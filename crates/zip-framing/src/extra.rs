@@ -132,7 +132,7 @@ impl<const N: usize> From<[ExtraHeaderId; N]> for ExtraHeaderIdSet {
 
 struct Extras<'a> {
     // ZIP64 sizes are reconciled separately and need no map allocation.
-    zip64: Option<&'a [u8]>,
+    zip64: Zip64Extra<'a>,
     fields: BTreeMap<ExtraHeaderId, &'a [u8]>,
     owner: Option<UnixOwner<'a>>,
 }
@@ -142,7 +142,6 @@ struct Extras<'a> {
 pub(crate) struct CentralExtras {
     /// ZIP64 alone needs no copy once its values have been resolved.
     bytes: Box<[u8]>,
-    pub(crate) has_zip64: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -160,11 +159,21 @@ impl CentralExtras {
         comment: &[u8],
         policy: ExtraFieldPolicy,
         position: u64,
-    ) -> Result<(Self, MemberPayload, u64), Error> {
+    ) -> Result<(Self, MemberPayload, u64, bool), Error> {
+        if let Some(zip64) = Zip64Extra::parse_only(bytes) {
+            let (payload, local_offset) = zip64.central_payload(header, location, position)?;
+            return Ok((
+                Self {
+                    bytes: Box::default(),
+                },
+                payload,
+                local_offset,
+                zip64.0.is_some(),
+            ));
+        }
+
         let extras = Extras::parse(bytes, Header::Central, policy, position)?;
-        let (offset, disk) = location;
-        let (fields, local_offset) = extras.central_payload(header, offset, disk, position)?;
-        let payload = fields.validate(header.common.method, position)?;
+        let (payload, local_offset) = extras.zip64.central_payload(header, location, position)?;
         extras.validate(path, Some(comment), policy, position)?;
         let central = Self {
             bytes: if extras.fields.is_empty() {
@@ -172,9 +181,8 @@ impl CentralExtras {
             } else {
                 bytes.into()
             },
-            has_zip64: extras.zip64.is_some(),
         };
-        Ok((central, payload, local_offset))
+        Ok((central, payload, local_offset, extras.zip64.0.is_some()))
     }
 
     /// Checks local extras under the same policy and reconciles them with this header.
@@ -187,132 +195,48 @@ impl CentralExtras {
         allow_redundant_zip64_sizes: bool,
         position: u64,
     ) -> Result<(PayloadFields, bool, Option<Vec<u8>>), Error> {
+        if self.bytes.is_empty()
+            && let Some(zip64) = Zip64Extra::parse_only(bytes)
+        {
+            let payload = zip64.local_payload(header, allow_redundant_zip64_sizes, position)?;
+            return Ok((payload, zip64.0.is_some(), None));
+        }
+
         let extras = Extras::parse(bytes, Header::Local, policy, position)?;
-        let payload = extras.local_payload(header, allow_redundant_zip64_sizes, position)?;
+        let payload = extras
+            .zip64
+            .local_payload(header, allow_redundant_zip64_sizes, position)?;
         extras.validate(path, None, policy, position)?;
-        // A descriptor uses ZIP64 widths if either header has ZIP64 extra values.
-        let zip64 = extras.zip64.is_some() || self.has_zip64;
+        let zip64 = extras.zip64.0.is_some();
         let unix_data = extras.resolve(self, policy, position)?;
         Ok((payload, zip64, unix_data))
     }
 }
 
-impl<'a> Extras<'a> {
-    fn validate(
-        &self,
-        path: &str,
-        comment: Option<&[u8]>,
-        policy: ExtraFieldPolicy,
-        position: u64,
-    ) -> Result<(), Error> {
-        if self.fields.is_empty() {
-            return Ok(());
-        }
-        self.check_name(path, position)?;
-        if let Some(comment) = comment {
-            self.check_comment(comment, position)?;
-        }
-        let allowed = match policy {
-            ExtraFieldPolicy::Zip64Only => ExtraHeaderIdSet::default(),
-            ExtraFieldPolicy::AllowListed(allowed) => allowed,
-            ExtraFieldPolicy::AllowKnown | ExtraFieldPolicy::Permissive => return Ok(()),
-        };
-        if let Some(&identifier) = self.fields.keys().find(|&&id| !allowed.contains(id)) {
-            return Err(policy_violation(
-                position,
-                IndexPolicyViolation::ExtraField { identifier },
-            ));
-        }
-        Ok(())
-    }
+/// ZIP64 values can be resolved without collecting the optional fields.
+#[derive(Clone, Copy)]
+struct Zip64Extra<'a>(Option<&'a [u8]>);
 
+impl<'a> Zip64Extra<'a> {
+    /// Recognizes empty extras or one complete ZIP64 extra field.
     #[inline]
-    fn parse(
-        bytes: &'a [u8],
-        header: Header,
-        policy: ExtraFieldPolicy,
-        position: u64,
-    ) -> Result<Self, Error> {
-        // Most headers have no extras or just ZIP64 values. Leave layout
-        // validation and duplicate detection for other fields to the full parser.
-        let zip64 = if bytes.is_empty() {
-            None
-        } else if let Some(([id_low, id_high, length_low, length_high], data)) =
-            bytes.split_first_chunk::<{ extra::HEADER_SIZE }>()
-            && u16::from_le_bytes([*id_low, *id_high]) == ExtraHeaderId::Zip64 as u16
+    fn parse_only(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return Some(Self(None));
+        }
+        let ([id_low, id_high, length_low, length_high], data) =
+            bytes.split_first_chunk::<{ extra::HEADER_SIZE }>()?;
+        if u16::from_le_bytes([*id_low, *id_high]) == ExtraHeaderId::Zip64 as u16
             && data.len() == usize::from(u16::from_le_bytes([*length_low, *length_high]))
         {
-            Some(data)
+            Some(Self(Some(data)))
         } else {
-            return Self::parse_fields(bytes, header, policy, position);
-        };
-        Ok(Self {
-            zip64,
-            fields: BTreeMap::new(),
-            owner: None,
-        })
-    }
-
-    fn parse_fields(
-        mut bytes: &'a [u8],
-        header: Header,
-        policy: ExtraFieldPolicy,
-        position: u64,
-    ) -> Result<Self, Error> {
-        let mut extras = Self {
-            zip64: None,
-            fields: BTreeMap::new(),
-            owner: None,
-        };
-
-        let mut unknown = BTreeSet::new();
-        let duplicate = || invalid(position, "duplicate extra-field identifier");
-        while !bytes.is_empty() {
-            let Some((prefix, remaining)) = bytes.split_first_chunk::<{ extra::HEADER_SIZE }>()
-            else {
-                return Err(invalid(position, "truncated extra-field header"));
-            };
-
-            let [identifier_low, identifier_high, length_low, length_high] = *prefix;
-            let length = usize::from(u16::from_le_bytes([length_low, length_high]));
-            let Some((data, remaining)) = remaining.split_at_checked(length) else {
-                return Err(invalid(position, "truncated extra-field data"));
-            };
-
-            let raw_id = u16::from_le_bytes([identifier_low, identifier_high]);
-            match ExtraHeaderId::try_from(raw_id) {
-                Ok(ExtraHeaderId::Zip64) => {
-                    if extras.zip64.replace(data).is_some() {
-                        return Err(duplicate());
-                    }
-                }
-                Ok(identifier) => {
-                    if extras.fields.insert(identifier, data).is_some() {
-                        return Err(duplicate());
-                    }
-                    let owner = identifier.validate_layout(header, data, position)?;
-                    extras.owner = merge_owners(extras.owner, owner, position)?;
-                }
-                Err(identifier) if policy == ExtraFieldPolicy::Permissive => {
-                    if !unknown.insert(identifier) {
-                        return Err(duplicate());
-                    }
-                }
-                Err(identifier) => {
-                    return Err(Error::UnsupportedExtraField {
-                        position,
-                        identifier,
-                    });
-                }
-            }
-            bytes = remaining;
+            None
         }
-
-        Ok(extras)
     }
 
     fn local_payload(
-        &self,
+        self,
         header: MemberHeader,
         allow_redundant_zip64_sizes: bool,
         position: u64,
@@ -324,7 +248,7 @@ impl<'a> Extras<'a> {
 
         // Older CPython repeated the 32-bit sizes without declaring version 4.5.
         // Set aside that pair and check it against the resolved sizes below.
-        let mut field = self.zip64;
+        let mut field = self.0;
         let redundant = field.take_if(|data| {
             !required
                 && data.len() == extra::ZIP64_LOCAL_SIZE
@@ -352,14 +276,13 @@ impl<'a> Extras<'a> {
 
     #[inline]
     fn central_payload(
-        &self,
+        self,
         header: MemberHeader,
-        offset: u32,
-        disk: u16,
+        (offset, disk): (u32, u16),
         position: u64,
-    ) -> Result<(PayloadFields, u64), Error> {
+    ) -> Result<(MemberPayload, u64), Error> {
         let (payload, bytes) = Self::resolve_payload(
-            self.zip64,
+            self.0,
             header,
             usize::from(offset == u32::MAX) * 8 + usize::from(disk == u16::MAX) * 4,
             position,
@@ -384,7 +307,7 @@ impl<'a> Extras<'a> {
             });
         }
 
-        Ok((payload, offset))
+        Ok((payload.validate(header.common.method, position)?, offset))
     }
 
     #[inline]
@@ -425,6 +348,94 @@ impl<'a> Extras<'a> {
             },
             bytes,
         ))
+    }
+}
+
+impl<'a> Extras<'a> {
+    fn validate(
+        &self,
+        path: &str,
+        comment: Option<&[u8]>,
+        policy: ExtraFieldPolicy,
+        position: u64,
+    ) -> Result<(), Error> {
+        if self.fields.is_empty() {
+            return Ok(());
+        }
+        self.check_name(path, position)?;
+        if let Some(comment) = comment {
+            self.check_comment(comment, position)?;
+        }
+        let allowed = match policy {
+            ExtraFieldPolicy::Zip64Only => ExtraHeaderIdSet::default(),
+            ExtraFieldPolicy::AllowListed(allowed) => allowed,
+            ExtraFieldPolicy::AllowKnown | ExtraFieldPolicy::Permissive => return Ok(()),
+        };
+        if let Some(&identifier) = self.fields.keys().find(|&&id| !allowed.contains(id)) {
+            return Err(policy_violation(
+                position,
+                IndexPolicyViolation::ExtraField { identifier },
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse(
+        mut bytes: &'a [u8],
+        header: Header,
+        policy: ExtraFieldPolicy,
+        position: u64,
+    ) -> Result<Self, Error> {
+        let mut extras = Self {
+            zip64: Zip64Extra(None),
+            fields: BTreeMap::new(),
+            owner: None,
+        };
+
+        let mut unknown = BTreeSet::new();
+        let duplicate = || invalid(position, "duplicate extra-field identifier");
+        while !bytes.is_empty() {
+            let Some((prefix, remaining)) = bytes.split_first_chunk::<{ extra::HEADER_SIZE }>()
+            else {
+                return Err(invalid(position, "truncated extra-field header"));
+            };
+
+            let [identifier_low, identifier_high, length_low, length_high] = *prefix;
+            let length = usize::from(u16::from_le_bytes([length_low, length_high]));
+            let Some((data, remaining)) = remaining.split_at_checked(length) else {
+                return Err(invalid(position, "truncated extra-field data"));
+            };
+
+            let raw_id = u16::from_le_bytes([identifier_low, identifier_high]);
+            match ExtraHeaderId::try_from(raw_id) {
+                Ok(ExtraHeaderId::Zip64) => {
+                    if extras.zip64.0.replace(data).is_some() {
+                        return Err(duplicate());
+                    }
+                }
+                Ok(identifier) => {
+                    if extras.fields.insert(identifier, data).is_some() {
+                        return Err(duplicate());
+                    }
+                    let owner = identifier.validate_layout(header, data, position)?;
+                    extras.owner = merge_owners(extras.owner, owner, position)?;
+                }
+                Err(identifier) if policy == ExtraFieldPolicy::Permissive => {
+                    if !unknown.insert(identifier) {
+                        return Err(duplicate());
+                    }
+                }
+                Err(identifier) => {
+                    return Err(Error::UnsupportedExtraField {
+                        position,
+                        identifier,
+                    });
+                }
+            }
+            bytes = remaining;
+        }
+
+        Ok(extras)
     }
 
     /// Checks Unicode metadata against an already validated filename.
