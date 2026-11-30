@@ -226,7 +226,34 @@ impl<'a> Extras<'a> {
         Ok(())
     }
 
+    #[inline]
     fn parse(
+        bytes: &'a [u8],
+        header: Header,
+        policy: ExtraFieldPolicy,
+        position: u64,
+    ) -> Result<Self, Error> {
+        // Most headers have no extras or just ZIP64 values. Leave layout
+        // validation and duplicate detection for other fields to the full parser.
+        let zip64 = if bytes.is_empty() {
+            None
+        } else if let Some(([id_low, id_high, length_low, length_high], data)) =
+            bytes.split_first_chunk::<{ extra::HEADER_SIZE }>()
+            && u16::from_le_bytes([*id_low, *id_high]) == ExtraHeaderId::Zip64 as u16
+            && data.len() == usize::from(u16::from_le_bytes([*length_low, *length_high]))
+        {
+            Some(data)
+        } else {
+            return Self::parse_fields(bytes, header, policy, position);
+        };
+        Ok(Self {
+            zip64,
+            fields: BTreeMap::new(),
+            owner: None,
+        })
+    }
+
+    fn parse_fields(
         mut bytes: &'a [u8],
         header: Header,
         policy: ExtraFieldPolicy,
