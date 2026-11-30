@@ -485,8 +485,10 @@ async fn recursive_build_sorts_entries_batches_small_files_and_streams_large_fil
     {
         use std::os::unix::fs::PermissionsExt as _;
 
-        std::fs::set_permissions(source.join("a"), std::fs::Permissions::from_mode(0o755))
-            .expect("executable permissions should be set");
+        for (name, mode) in [("a", 0o744), ("z", 0o655)] {
+            std::fs::set_permissions(source.join(name), std::fs::Permissions::from_mode(mode))
+                .expect("source permissions should be set");
+        }
     }
 
     let format = MockFormat::new();
@@ -541,7 +543,7 @@ async fn recursive_build_sorts_entries_batches_small_files_and_streams_large_fil
     )));
     assert!(entries.iter().any(|entry| matches!(
         entry,
-        RecordedEntry::File { path, data, chunks, .. }
+        RecordedEntry::File { path, data, chunks, executable: false, .. }
             if path == "tree/z" && data == b"last" && *chunks == 1
     )));
     for (name, byte) in [("a", b'a'), ("b", b'b'), ("c", b'c')] {

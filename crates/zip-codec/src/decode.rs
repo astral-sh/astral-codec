@@ -5,7 +5,7 @@ use std::io::{self, SeekFrom};
 use archive_trait::{Archive, Member, MemberMetadata, MemberPayload, SpecialKind};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt};
-use zip_framing::{Entry, EntryKind, Index, IndexPolicy, IndexedEntry, constants::attributes};
+use zip_framing::{Entry, EntryKind, Index, IndexPolicy, IndexedEntry};
 
 pub use zip_framing::{
     CommentPolicy, CommentRule, ExtraFieldPolicy, ExtraHeaderId, ExtraHeaderIdSet,
@@ -380,9 +380,7 @@ impl<'a> TryFrom<&'a Entry<'_>> for Kind<'a> {
     fn try_from(entry: &'a Entry<'_>) -> Result<Self, Self::Error> {
         let directory = entry.directory();
         match entry.kind() {
-            EntryKind::File => Ok(Self::File(
-                entry.unix_mode() & attributes::UNIX_EXECUTABLE != 0,
-            )),
+            EntryKind::File => Ok(Self::File(entry.unix_mode() & 0o100 != 0)),
             EntryKind::Directory => Ok(Self::Directory),
             EntryKind::SymbolicLink { unix_target } => {
                 if directory.size() > u64::from(u16::MAX) {
