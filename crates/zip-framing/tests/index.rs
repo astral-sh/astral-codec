@@ -1091,6 +1091,7 @@ async fn validates_utf8_and_unicode_path_extras() -> TestResult {
 
     for name in [
         vec![0xff],
+        [&[b'a'; 63][..], b"\xc3("].concat(),
         b"/absolute".to_vec(),
         b"C:/drive".to_vec(),
         b"nul\0name".to_vec(),

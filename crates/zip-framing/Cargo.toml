@@ -11,6 +11,7 @@ license = { workspace = true }
 [dependencies]
 crc32fast = { workspace = true }
 memchr = { workspace = true }
+simdutf8 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt"] }
 
