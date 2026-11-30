@@ -2005,7 +2005,14 @@ async fn respects_directory_order_but_rejects_shared_or_unindexed_local_members(
     bytes.extend(end_record(2, central as u32, (end - central) as u32, &[]));
 
     let mut source = Cursor::new(&bytes);
-    let mut index = Index::read_with_policy(&mut source, all_features()).await?;
+    // One byte below the clone bound still covers both headers because the
+    // second member's descriptor is excluded from the actual metadata charge.
+    let policy = all_features().limits(Limits {
+        metadata_size: (end - first.payload.len() - second.payload.len() - 1) as u64,
+        ..Limits::default()
+    });
+    let mut index = Index::read_with_policy(&mut source, policy).await?;
+    assert!(index.try_clone().is_none());
 
     let entries: &[IndexedEntry] = index.entries();
     let directory: &CentralDirectoryEntry = entries[0].directory();
@@ -2339,6 +2346,7 @@ async fn charges_zip64_end_records_to_metadata_budget() -> TestResult {
             }),
         )
         .await?;
+        assert_eq!(index.try_clone().is_some(), metadata_size == total_budget);
         let result = index.validate_all(&mut source).await;
         if metadata_size == total_budget {
             result?;

@@ -19,7 +19,7 @@ use crate::payload::{CHUNK_SIZE, Payload};
 /// If a decoding operation returns an error or is cancelled while in progress,
 /// subsequent decoding operations return [`DecodeError::Poisoned`]. This applies
 /// to member iteration and selection, payload consumption, metadata validation,
-/// and [`Self::reader_mut`].
+/// [`Self::reader_mut`], and [`Self::try_clone_with_reader`].
 pub struct ZipArchive<R> {
     state: DecoderState<R>,
     poisoned: bool,
@@ -121,8 +121,11 @@ impl<R: AsyncRead + AsyncSeek + Unpin> ZipArchive<R> {
         policy: DecodePolicy,
     ) -> Result<Self, DecodeError> {
         let index = Index::read_with_policy(&mut reader, policy.framing).await?;
+        Ok(Self::from_index(reader, index))
+    }
 
-        Ok(Self {
+    fn from_index(reader: R, index: Index) -> Self {
+        Self {
             state: DecoderState {
                 reader,
                 index,
@@ -130,7 +133,30 @@ impl<R: AsyncRead + AsyncSeek + Unpin> ZipArchive<R> {
                 active: None,
             },
             poisoned: false,
-        })
+        }
+    }
+
+    /// Shares the parsed central directory with an independent decoder.
+    ///
+    /// `reader` must have its own seek position over the same immutable bytes.
+    /// Each decoder starts at the first member and validates its own local
+    /// records and payloads under the original [`DecodePolicy`].
+    ///
+    /// Call before resolving any members. Returns `Ok(None)` if resolution has
+    /// begun or if local headers and data descriptors together could exceed
+    /// the remaining metadata budget. In either case the original decoder
+    /// remains usable. A poisoned decoder returns [`DecodeError::Poisoned`].
+    ///
+    /// Cloning takes constant time and performs no I/O.
+    pub fn try_clone_with_reader(&self, reader: R) -> Result<Option<Self>, DecodeError> {
+        if self.poisoned {
+            return Err(DecodeError::Poisoned);
+        }
+        Ok(self
+            .state
+            .index
+            .try_clone()
+            .map(|index| Self::from_index(reader, index)))
     }
 
     /// Returns indexed members without fetching local records or payloads.

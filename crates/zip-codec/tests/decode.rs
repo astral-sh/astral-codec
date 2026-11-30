@@ -498,6 +498,10 @@ async fn seeks_by_index_and_drains_partially_read_payloads() -> TestResult {
         assert_eq!(archive.entries().len(), 5);
         assert_eq!(archive.entries()[1].directory().path(), "directory/file");
         assert!(archive.resolved(1).is_none());
+        let mut cloned = archive
+            .try_clone_with_reader(Cursor::new(bytes))?
+            .ok_or("expected a second decoder")?;
+        assert!(std::ptr::eq(archive.entries(), cloned.entries()));
 
         {
             let mut payload = file_payload(archive.member(1).await?)?;
@@ -505,7 +509,13 @@ async fn seeks_by_index_and_drains_partially_read_payloads() -> TestResult {
             let mut chunk = Vec::new();
             assert!(payload.next_chunk(&mut chunk, 1).await?);
             assert_eq!(chunk, b"h");
+
+            // Read a different member while the original payload is active.
+            assert!(cloned.resolved(1).is_none());
+            let other = file_payload(cloned.member(2).await?)?;
+            assert_eq!(contents(other).await?, b"UTF-8 filename");
         }
+        assert!(archive.try_clone_with_reader(Cursor::new(bytes))?.is_none());
 
         let entry = archive.resolved(1).ok_or("unresolved entry")?;
         assert_eq!(entry.directory().path(), "directory/file");
@@ -758,6 +768,10 @@ async fn cancellation_after_partial_io_poisoning_prevents_resume() -> TestResult
         assert_eq!(read_bytes.get(), 2, "{operation}");
         drop(future);
 
+        assert!(matches!(
+            archive.try_clone_with_reader(Interruptible::short_reads(STORED)),
+            Err(DecodeError::Poisoned)
+        ));
         assert!(
             matches!(archive.next_member().await, Err(DecodeError::Poisoned)),
             "{operation}"

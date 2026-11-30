@@ -1,4 +1,4 @@
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, mem};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, mem, sync::Arc};
 
 use memchr::memmem;
 use tokio::io::{AsyncRead, AsyncSeek};
@@ -247,7 +247,9 @@ impl IndexPolicy {
 #[derive(Debug)]
 pub struct Index {
     /// The indexed members, in central directory order.
-    entries: Vec<IndexedEntry>,
+    entries: Arc<Vec<IndexedEntry>>,
+    /// Bytes before the central directory excluding compressed payloads.
+    local_metadata_bound: u64,
     /// Cached resolutions in directory order, allocated on first access.
     resolved: Vec<Option<ResolvedMember>>,
     /// Policy used to validate local records on member access.
@@ -263,6 +265,26 @@ impl Index {
     /// Borrows indexed members, without fetching local records or payloads.
     pub fn entries(&self) -> &[IndexedEntry] {
         &self.entries
+    }
+
+    /// Shares the central directory with a fresh index over the same immutable source.
+    ///
+    /// Returns [`None`] if local record resolution has begun or if the remaining
+    /// metadata budget cannot cover every member's non-payload bytes. This
+    /// conservative bound includes data descriptors. Local checks and their
+    /// cached results are independent for each index.
+    pub fn try_clone(&self) -> Option<Self> {
+        if !self.resolved.is_empty() {
+            return None;
+        }
+        let mut budget = self.budget;
+        budget.charge_metadata(self.local_metadata_bound).ok()?;
+        Some(Self {
+            entries: Arc::clone(&self.entries),
+            resolved: Vec::new(),
+            buffer: Vec::new(),
+            ..*self
+        })
     }
 
     /// Returns a previously checked entry by index, without performing I/O.
@@ -300,7 +322,7 @@ impl Index {
         let mut buffered = RecordReader::new(reader, 64 * 1024, &mut buffer.0);
         let end =
             CentralDirectory::read(&mut buffered, &mut budget, policy.comments.archive).await?;
-        let mut entries = end
+        let (mut entries, compressed_size) = end
             .read_entries(&mut buffered, &mut budget, &policy)
             .await?;
 
@@ -359,7 +381,9 @@ impl Index {
         Ok(Self {
             resolved: Vec::new(),
             policy,
-            entries,
+            // The disjoint record spans cover 0..end.offset and each fits its payload.
+            local_metadata_bound: end.offset - compressed_size,
+            entries: Arc::new(entries),
             budget,
             buffer: Vec::new(),
         })
@@ -546,17 +570,18 @@ impl CentralDirectory {
         Ok(directory)
     }
 
-    /// Reads the entries from this checked directory and charges their output sizes.
+    /// Reads the entries, charges their output sizes, and sums their compressed sizes.
     async fn read_entries<R: AsyncRead + AsyncSeek + Unpin>(
         &self,
         reader: &mut RecordReader<'_, R>,
         budget: &mut Budget,
         policy: &IndexPolicy,
-    ) -> Result<Vec<IndexedEntry>, Error> {
+    ) -> Result<(Vec<IndexedEntry>, u64), Error> {
         let end = add(self.offset, self.size)?;
         let mut position = self.offset;
         // The entry count and directory size have already passed their budgets.
         let mut entries = Vec::with_capacity(self.count as usize);
+        let mut compressed_size = 0;
 
         if self.size >= size::SIGNATURE as u64 {
             let mut signature = [0; size::SIGNATURE];
@@ -573,6 +598,7 @@ impl CentralDirectory {
         while entries.len() < self.count as usize {
             match CentralDirectoryEntry::parse(bytes, position, budget, policy)? {
                 BufferedEntry::Complete(entry, length) => {
+                    compressed_size = add(compressed_size, entry.compressed_size())?;
                     entries.push(IndexedEntry::new(entry, self.offset)?);
                     position += length as u64;
                     bytes = &bytes[length..];
@@ -593,7 +619,7 @@ impl CentralDirectory {
             ));
         }
 
-        Ok(entries)
+        Ok((entries, compressed_size))
     }
 }
 
