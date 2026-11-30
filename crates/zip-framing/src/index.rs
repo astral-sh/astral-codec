@@ -484,7 +484,7 @@ impl CentralDirectory {
         // EOCD has a 16-bit comment length. Never search before this bounded tail.
         let tail_size = length.min(size::END as u64 + u64::from(u16::MAX)) as usize;
         let tail_start = length - tail_size as u64;
-        let tail = reader.read_slice(tail_start, tail_size, length).await?;
+        let tail = reader.read_window(tail_start, tail_size, length).await?;
 
         let (offset, end) = find_end(tail, tail_start)?;
         let position = tail_start + offset as u64;
@@ -606,8 +606,7 @@ impl CentralDirectory {
                 BufferedEntry::Incomplete(needed) => {
                     // Yield between bounded read-ahead windows.
                     tokio::task::yield_now().await;
-                    reader.read_slice(position, needed, end).await?;
-                    bytes = reader.buffered(position, end);
+                    bytes = reader.read_window(position, needed, end).await?;
                 }
             }
         }
