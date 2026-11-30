@@ -184,7 +184,7 @@ pub(crate) async fn extract<A: Archive>(
                     }
                 }
                 Member::HardLink { size, payload, .. } => {
-                    root.extract_hard_link(&decoded, size, payload, &mut chunk_buffer)
+                    root.extract_hard_link(decoded, size, payload, &mut chunk_buffer)
                         .await?;
                 }
                 Member::Special { kind, .. } => {

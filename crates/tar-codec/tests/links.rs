@@ -882,13 +882,10 @@ async fn hard_links_require_prior_archive_targets() {
 
 #[tokio::test]
 async fn rejects_directory_required_hard_link_targets() {
-    let temp = tempdir().expect("temporary directory should be created");
     let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
-    for (index, target) in ["a/", "a/.", "a//", "./a/", "a/./", "a/child/.."]
-        .into_iter()
-        .enumerate()
-    {
-        let destination = temp.path().join(index.to_string());
+    for target in ["a/", "a/.", "a//", "./a/", "a/./", "a/child/.."] {
+        let temp = tempdir().expect("temporary directory should be created");
+        let destination = temp.path().join("out");
         let mut archive = ArchiveBuilder::new();
         archive
             .ustar("a", b'0', b"contents", "", 0o644)
@@ -900,8 +897,8 @@ async fn rejects_directory_required_hard_link_targets() {
         assert!(
             matches!(
                 &result,
-                Err(ExtractError::InvalidLink { path, target: rejected, .. })
-                    if path == Path::new("link") && rejected == target
+                Err(ExtractError::InvalidLink { path, target: rejected_target, .. })
+                    if path == Path::new("link") && rejected_target == target
             ),
             "unexpected extraction result for {target:?}: {result:?}"
         );
