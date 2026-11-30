@@ -122,23 +122,12 @@ async fn ignoring_trailing_data_leaves_the_reader_at_the_marker() -> TestResult 
 }
 
 #[tokio::test]
-async fn only_owner_execute_marks_a_file_executable() -> TestResult {
-    for (mode, expected) in [(0o654, false), (0o645, false), (0o744, true)] {
-        let bytes = single_pax_member("file", b'0', b"", "", mode);
-        let mut archive = TarArchive::new(bytes.as_slice());
-        let Some(Member::File { executable, .. }) = archive.next_member().await? else {
-            return Err(io::Error::other("expected regular file member").into());
-        };
-        assert_eq!(executable, expected, "mode {mode:o}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn projects_every_member_kind_and_streams_payloads() -> TestResult {
     let mut archive = ArchiveBuilder::new();
     archive
-        .ustar("file", b'0', b"contents", "", 0o755)
+        .ustar("file", b'0', b"contents", "", 0o744)
+        .ustar("group", b'0', b"", "", 0o654)
+        .ustar("other", b'0', b"", "", 0o645)
         .ustar("contiguous", b'7', b"contiguous", "", 0o644)
         .ustar("directory", b'5', b"", "", 0o755)
         .ustar("symbolic", b'2', b"", "file", 0o777)
@@ -163,6 +152,13 @@ async fn projects_every_member_kind_and_streams_payloads() -> TestResult {
     assert_eq!(size, 8);
     assert!(executable);
     assert_eq!(read_payload(payload).await?, b"contents");
+
+    for path in ["group", "other"] {
+        assert!(matches!(
+            members.next().await?,
+            Some(Member::File { metadata, executable: false, .. }) if metadata.path == path
+        ));
+    }
 
     let Some(Member::File {
         metadata, payload, ..
