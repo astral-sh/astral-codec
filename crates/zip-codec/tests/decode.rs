@@ -200,6 +200,19 @@ async fn opts_in_to_literal_backslashes_in_member_names() -> TestResult {
 }
 
 #[tokio::test]
+async fn only_owner_execute_marks_a_file_executable() -> TestResult {
+    for (mode, expected) in [(0o100654, false), (0o100645, false), (0o100744, true)] {
+        let bytes = member_with_attributes(&[], HostSystem::Unix, mode << 16)?;
+        let mut archive = ZipArchive::open(Cursor::new(bytes)).await?;
+        let Some(Member::File { executable, .. }) = archive.member(0).await? else {
+            return Err(io::Error::other("expected regular file member").into());
+        };
+        assert_eq!(executable, expected, "mode {mode:o}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn enforces_kind_projection_after_metadata_resolution() -> TestResult {
     for (attributes, expected_kind, expected_error) in [
         (0x08, Some(DecodedEntryKind::VolumeLabel), "volume label"),

@@ -68,7 +68,8 @@ pub enum Member<P> {
         /// `payload` must yield exactly this many bytes before completing
         /// successfully. Format-level framing and compression are excluded.
         size: u64,
-        /// Whether the archived mode carries executable intent.
+        /// Whether the archive marks the file executable. For Unix modes,
+        /// this reflects the owner execute bit (`0o100`).
         executable: bool,
         /// The streaming member payload.
         payload: P,

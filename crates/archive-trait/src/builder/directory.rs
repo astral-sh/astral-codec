@@ -50,6 +50,9 @@ impl FilePayload<'static> {
 impl<B: ArchiveBuilder> Builder<B> {
     /// Recursively adds a filesystem directory beneath its UTF-8 basename.
     ///
+    /// On Unix, the owner execute bit determines whether a regular file is
+    /// marked executable in the archive.
+    ///
     /// Entries are visited in deterministic sorted order and files are streamed
     /// with bounded memory and default file options. Source symbolic links are
     /// rejected by default;
@@ -350,7 +353,7 @@ impl SourceError {
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
-    metadata.permissions().mode() & 0o111 != 0
+    metadata.permissions().mode() & 0o100 != 0
 }
 
 #[cfg(not(unix))]
