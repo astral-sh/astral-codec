@@ -19,7 +19,7 @@ use crate::payload::{CHUNK_SIZE, Payload};
 /// If a decoding operation returns an error or is cancelled while in progress,
 /// subsequent decoding operations return [`DecodeError::Poisoned`]. This applies
 /// to member iteration and selection, payload consumption, metadata validation,
-/// [`Self::reader_mut`], and [`Self::try_fork`].
+/// [`Self::reader_mut`], and [`Self::try_clone_with_reader`].
 pub struct ZipArchive<R> {
     state: DecoderState<R>,
     poisoned: bool,
@@ -147,16 +147,16 @@ impl<R: AsyncRead + AsyncSeek + Unpin> ZipArchive<R> {
     /// the remaining metadata budget. In either case the original decoder
     /// remains usable. A poisoned decoder returns [`DecodeError::Poisoned`].
     ///
-    /// The first fork checks the indexed record bounds in linear time.
-    /// Subsequent forks reuse that check. Forking performs no I/O.
-    pub fn try_fork(&self, reader: R) -> Result<Option<Self>, DecodeError> {
+    /// The first call checks the indexed record bounds in linear time.
+    /// Subsequent calls reuse that check. Cloning performs no I/O.
+    pub fn try_clone_with_reader(&self, reader: R) -> Result<Option<Self>, DecodeError> {
         if self.poisoned {
             return Err(DecodeError::Poisoned);
         }
         Ok(self
             .state
             .index
-            .try_fork()
+            .try_clone()
             .map(|index| Self::from_index(reader, index)))
     }
 

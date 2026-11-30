@@ -266,7 +266,7 @@ pub struct Index {
 struct IndexedDirectory {
     entries: Vec<IndexedEntry>,
     policy: IndexPolicy,
-    /// Computed on the first fork, before charging any local headers.
+    /// Computed on the first clone attempt, before charging any local headers.
     fits_budget: OnceLock<bool>,
 }
 
@@ -282,7 +282,7 @@ impl Index {
     /// metadata budget cannot cover every member's non-payload bytes. This
     /// conservative bound includes data descriptors. Local checks and their
     /// cached results are independent for each index.
-    pub fn try_fork(&self) -> Option<Self> {
+    pub fn try_clone(&self) -> Option<Self> {
         if !self.resolved.is_empty() {
             return None;
         }

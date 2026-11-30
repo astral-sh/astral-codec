@@ -492,29 +492,33 @@ async fn appends_remaining_payload_and_preserves_prefixes() -> TestResult {
 }
 
 #[tokio::test]
-async fn forks_share_the_directory_and_decode_independently() -> TestResult {
+async fn clones_share_the_directory_and_decode_independently() -> TestResult {
     let mut archive = ZipArchive::open(Cursor::new(DEFLATE)).await?;
-    let mut fork = archive
-        .try_fork(Cursor::new(DEFLATE))?
-        .ok_or("expected a fork")?;
-    assert!(std::ptr::eq(archive.entries(), fork.entries()));
+    let mut cloned = archive
+        .try_clone_with_reader(Cursor::new(DEFLATE))?
+        .ok_or("expected a second decoder")?;
+    assert!(std::ptr::eq(archive.entries(), cloned.entries()));
 
     let mut payload = file_payload(archive.member(1).await?)?;
     let mut chunk = Vec::new();
     assert!(payload.next_chunk(&mut chunk, 1).await?);
     assert_eq!(chunk, b"h");
 
-    assert!(fork.resolved(1).is_none());
-    let other = file_payload(fork.member(2).await?)?;
+    assert!(cloned.resolved(1).is_none());
+    let other = file_payload(cloned.member(2).await?)?;
     assert_eq!(contents(other).await?, b"UTF-8 filename");
-    assert!(fork.try_fork(Cursor::new(DEFLATE))?.is_none());
+    assert!(
+        cloned
+            .try_clone_with_reader(Cursor::new(DEFLATE))?
+            .is_none()
+    );
     assert_eq!(contents(payload).await?.len(), 139_999);
     assert!(archive.resolved(2).is_none());
     Ok(())
 }
 
 #[tokio::test]
-async fn declines_a_fork_when_descriptors_push_the_bound_over_budget() -> TestResult {
+async fn declines_to_clone_when_descriptors_push_the_bound_over_budget() -> TestResult {
     let bytes = include_bytes!("fixtures/deflate-descriptor.zip");
     let policy = DecodePolicy::default().allow_stored_data_descriptors(true);
     let archive = ZipArchive::open_with_policy(Cursor::new(bytes), policy).await?;
@@ -529,7 +533,7 @@ async fn declines_a_fork_when_descriptors_push_the_bound_over_budget() -> TestRe
         ..Limits::default()
     });
     let mut archive = ZipArchive::open_with_policy(Cursor::new(bytes), policy).await?;
-    assert!(archive.try_fork(Cursor::new(bytes))?.is_none());
+    assert!(archive.try_clone_with_reader(Cursor::new(bytes))?.is_none());
     // Sequential validation charges only the actual headers.
     archive.validate_all().await?;
     Ok(())
@@ -803,7 +807,7 @@ async fn cancellation_after_partial_io_poisoning_prevents_resume() -> TestResult
         drop(future);
 
         assert!(matches!(
-            archive.try_fork(Interruptible::short_reads(STORED)),
+            archive.try_clone_with_reader(Interruptible::short_reads(STORED)),
             Err(DecodeError::Poisoned)
         ));
         assert!(
