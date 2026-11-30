@@ -165,7 +165,7 @@ enum FilePayloadInner<'a> {
     /// state to communicate that the payload has been consumed.
     Buffered(Option<&'a [u8]>),
     Reader {
-        source: Pin<Box<dyn AsyncRead + 'a>>,
+        source: Pin<Box<dyn AsyncRead + Send + 'a>>,
         filesystem_path: Option<&'a Path>,
         buffer: Vec<u8>,
         remaining: u64,
@@ -181,7 +181,7 @@ impl<'a> FilePayload<'a> {
     /// fail.
     pub fn new<R>(size: u64, source: R) -> Self
     where
-        R: AsyncRead + 'a,
+        R: AsyncRead + Send + 'a,
     {
         Self::streaming(size, source, Vec::new(), None)
     }
@@ -219,7 +219,7 @@ impl<'a> FilePayload<'a> {
         filesystem_path: Option<&'a Path>,
     ) -> Self
     where
-        R: AsyncRead + 'a,
+        R: AsyncRead + Send + 'a,
     {
         Self {
             size,

@@ -234,7 +234,7 @@ async fn manual_entries_preserve_order_metadata_options_and_collision_state() {
         .await
         .expect("first entry should be added");
     let mut readme_source = b"hello trailing".as_slice();
-    let readme_reader: &mut (dyn AsyncRead + Unpin) = &mut readme_source;
+    let readme_reader: &mut (dyn AsyncRead + Send + Unpin) = &mut readme_source;
     builder
         .add_file(
             "README",
