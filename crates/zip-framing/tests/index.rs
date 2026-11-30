@@ -2339,6 +2339,7 @@ async fn charges_zip64_end_records_to_metadata_budget() -> TestResult {
             }),
         )
         .await?;
+        assert_eq!(index.try_fork().is_some(), metadata_size == total_budget);
         let result = index.validate_all(&mut source).await;
         if metadata_size == total_budget {
             result?;

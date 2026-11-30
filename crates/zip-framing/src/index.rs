@@ -1,4 +1,10 @@
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, mem};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
+    mem,
+    sync::{Arc, OnceLock},
+};
 
 use memchr::memmem;
 use tokio::io::{AsyncRead, AsyncSeek};
@@ -246,12 +252,9 @@ impl IndexPolicy {
 /// [`Self::entry`].
 #[derive(Debug)]
 pub struct Index {
-    /// The indexed members, in central directory order.
-    entries: Vec<IndexedEntry>,
+    directory: Arc<IndexedDirectory>,
     /// Cached resolutions in directory order, allocated on first access.
     resolved: Vec<Option<ResolvedMember>>,
-    /// Policy used to validate local records on member access.
-    policy: IndexPolicy,
     /// The parse budget. This is debited against when parsing local
     /// file entries and reconciling local/central metadata.
     budget: Budget,
@@ -259,10 +262,46 @@ pub struct Index {
     buffer: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct IndexedDirectory {
+    entries: Vec<IndexedEntry>,
+    policy: IndexPolicy,
+    /// Computed on the first fork, before charging any local headers.
+    fits_budget: OnceLock<bool>,
+}
+
 impl Index {
     /// Borrows indexed members, without fetching local records or payloads.
     pub fn entries(&self) -> &[IndexedEntry] {
-        &self.entries
+        &self.directory.entries
+    }
+
+    /// Shares the central directory with a fresh index over the same immutable source.
+    ///
+    /// Returns [`None`] if local record resolution has begun or if the remaining
+    /// metadata budget cannot cover every member's non-payload bytes. This
+    /// conservative bound includes data descriptors. Local checks and their
+    /// cached results are independent for each index.
+    pub fn try_fork(&self) -> Option<Self> {
+        if !self.resolved.is_empty() {
+            return None;
+        }
+        let fits_budget = self.directory.fits_budget.get_or_init(|| {
+            let mut budget = self.budget;
+            self.entries().iter().all(|entry| {
+                // The validated, disjoint record bounds include the compressed
+                // payload. The rest bounds the local header, filename and extras.
+                let range = entry.record_range();
+                let overhead = range.end - range.start - entry.directory().compressed_size();
+                budget.charge_metadata(overhead).is_ok()
+            })
+        });
+        fits_budget.then(|| Self {
+            directory: Arc::clone(&self.directory),
+            resolved: Vec::new(),
+            budget: self.budget,
+            buffer: Vec::new(),
+        })
     }
 
     /// Returns a previously checked entry by index, without performing I/O.
@@ -270,7 +309,7 @@ impl Index {
     /// Returns [`None`] if the index is out of bounds or the member is unresolved.
     pub fn resolved(&self, index: usize) -> Option<Entry<'_>> {
         Some(Entry {
-            indexed: self.entries.get(index)?,
+            indexed: self.entries().get(index)?,
             resolved: self.resolved.get(index)?.as_ref()?,
         })
     }
@@ -357,9 +396,12 @@ impl Index {
         }
 
         Ok(Self {
+            directory: Arc::new(IndexedDirectory {
+                entries,
+                policy,
+                fits_budget: OnceLock::new(),
+            }),
             resolved: Vec::new(),
-            policy,
-            entries,
             budget,
             buffer: Vec::new(),
         })
@@ -374,12 +416,13 @@ impl Index {
         reader: &mut R,
         index: usize,
     ) -> Result<Option<Entry<'_>>, Error> {
-        let Some(indexed) = self.entries.get(index) else {
+        let Some(indexed) = self.directory.entries.get(index) else {
             return Ok(None);
         };
 
         if self.resolved.is_empty() {
-            self.resolved.resize_with(self.entries.len(), || None);
+            self.resolved
+                .resize_with(self.directory.entries.len(), || None);
         }
 
         let resolved = match &mut self.resolved[index] {
@@ -397,7 +440,7 @@ impl Index {
                 // again on retry. Publish the cache and budget only after success.
                 let mut pending_budget = self.budget;
                 let resolved = indexed
-                    .read_local(&mut buffered, &mut pending_budget, &self.policy)
+                    .read_local(&mut buffered, &mut pending_budget, &self.directory.policy)
                     .await?;
                 self.budget = pending_budget;
                 slot.insert(resolved)
@@ -418,7 +461,7 @@ impl Index {
         &mut self,
         reader: &mut R,
     ) -> Result<(), Error> {
-        for index in 0..self.entries.len() {
+        for index in 0..self.entries().len() {
             self.entry(reader, index).await?;
             tokio::task::consume_budget().await;
         }
