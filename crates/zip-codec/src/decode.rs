@@ -147,8 +147,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> ZipArchive<R> {
     /// the remaining metadata budget. In either case the original decoder
     /// remains usable. A poisoned decoder returns [`DecodeError::Poisoned`].
     ///
-    /// The first call checks the indexed record bounds in linear time.
-    /// Subsequent calls reuse that check. Cloning performs no I/O.
+    /// Cloning takes constant time and performs no I/O.
     pub fn try_clone_with_reader(&self, reader: R) -> Result<Option<Self>, DecodeError> {
         if self.poisoned {
             return Err(DecodeError::Poisoned);

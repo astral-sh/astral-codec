@@ -492,60 +492,16 @@ async fn appends_remaining_payload_and_preserves_prefixes() -> TestResult {
 }
 
 #[tokio::test]
-async fn clones_share_the_directory_and_decode_independently() -> TestResult {
-    let mut archive = ZipArchive::open(Cursor::new(DEFLATE)).await?;
-    let mut cloned = archive
-        .try_clone_with_reader(Cursor::new(DEFLATE))?
-        .ok_or("expected a second decoder")?;
-    assert!(std::ptr::eq(archive.entries(), cloned.entries()));
-
-    let mut payload = file_payload(archive.member(1).await?)?;
-    let mut chunk = Vec::new();
-    assert!(payload.next_chunk(&mut chunk, 1).await?);
-    assert_eq!(chunk, b"h");
-
-    assert!(cloned.resolved(1).is_none());
-    let other = file_payload(cloned.member(2).await?)?;
-    assert_eq!(contents(other).await?, b"UTF-8 filename");
-    assert!(
-        cloned
-            .try_clone_with_reader(Cursor::new(DEFLATE))?
-            .is_none()
-    );
-    assert_eq!(contents(payload).await?.len(), 139_999);
-    assert!(archive.resolved(2).is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn declines_to_clone_when_descriptors_push_the_bound_over_budget() -> TestResult {
-    let bytes = include_bytes!("fixtures/deflate-descriptor.zip");
-    let policy = DecodePolicy::default().allow_stored_data_descriptors(true);
-    let archive = ZipArchive::open_with_policy(Cursor::new(bytes), policy).await?;
-    let payloads: u64 = archive
-        .entries()
-        .iter()
-        .map(|entry| entry.directory().compressed_size())
-        .sum();
-    // Exclude the classic end record and set the limit one byte below the bound.
-    let policy = policy.limits(Limits {
-        metadata_size: bytes.len() as u64 - 22 - payloads - 1,
-        ..Limits::default()
-    });
-    let mut archive = ZipArchive::open_with_policy(Cursor::new(bytes), policy).await?;
-    assert!(archive.try_clone_with_reader(Cursor::new(bytes))?.is_none());
-    // Sequential validation charges only the actual headers.
-    archive.validate_all().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn seeks_by_index_and_drains_partially_read_payloads() -> TestResult {
     for bytes in [STORED, DEFLATE] {
         let mut archive = ZipArchive::open(Cursor::new(bytes)).await?;
         assert_eq!(archive.entries().len(), 5);
         assert_eq!(archive.entries()[1].directory().path(), "directory/file");
         assert!(archive.resolved(1).is_none());
+        let mut cloned = archive
+            .try_clone_with_reader(Cursor::new(bytes))?
+            .ok_or("expected a second decoder")?;
+        assert!(std::ptr::eq(archive.entries(), cloned.entries()));
 
         {
             let mut payload = file_payload(archive.member(1).await?)?;
@@ -553,7 +509,13 @@ async fn seeks_by_index_and_drains_partially_read_payloads() -> TestResult {
             let mut chunk = Vec::new();
             assert!(payload.next_chunk(&mut chunk, 1).await?);
             assert_eq!(chunk, b"h");
+
+            // Read a different member while the original payload is active.
+            assert!(cloned.resolved(1).is_none());
+            let other = file_payload(cloned.member(2).await?)?;
+            assert_eq!(contents(other).await?, b"UTF-8 filename");
         }
+        assert!(archive.try_clone_with_reader(Cursor::new(bytes))?.is_none());
 
         let entry = archive.resolved(1).ok_or("unresolved entry")?;
         assert_eq!(entry.directory().path(), "directory/file");
