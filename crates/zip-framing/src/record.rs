@@ -45,8 +45,8 @@ impl<'a, R: AsyncRead + AsyncSeek + Unpin> RecordReader<'a, R> {
         &self.buffer[(position - self.start) as usize..(window_end - self.start) as usize]
     }
 
-    /// Borrows a checked span, filling the read-ahead window when necessary.
-    pub(crate) async fn read_slice(
+    /// Borrows the window from `position`, filling it if fewer than `length` bytes are ready.
+    pub(crate) async fn read_window(
         &mut self,
         position: u64,
         length: usize,
@@ -68,8 +68,7 @@ impl<'a, R: AsyncRead + AsyncSeek + Unpin> RecordReader<'a, R> {
             self.start = position;
         }
 
-        let offset = (position - self.start) as usize;
-        Ok(&self.buffer[offset..offset + length])
+        Ok(self.buffered(position, end))
     }
 
     // Every read, including read-ahead, is bounded by its containing record span.
@@ -419,17 +418,18 @@ mod tests {
 
         // An allocation of this size would fail before any I/O could occur.
         assert!(matches!(
-            reader.read_slice(0, usize::MAX, 4).await,
+            reader.read_window(0, usize::MAX, 4).await,
             Err(Error::Invalid {
                 position: 0,
                 reason: "record extends beyond its container",
             })
         ));
-        assert_eq!(reader.read_slice(1, 2, 4).await?, [2, 3]);
+        assert_eq!(reader.read_window(1, 2, 4).await?, [2, 3, 4]);
+        assert_eq!(reader.read_window(1, 1, 2).await?, [2]);
 
         // Spare capacity from a larger window must not cause read-ahead beyond
         // the current container, even though the source has more bytes.
-        assert_eq!(reader.read_slice(0, 2, 2).await?, [1, 2]);
+        assert_eq!(reader.read_window(0, 2, 2).await?, [1, 2]);
         assert_eq!(reader.inner.position(), 2);
 
         Ok(())
