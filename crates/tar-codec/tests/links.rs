@@ -1,7 +1,8 @@
 pub mod support;
 
+use std::path::Path;
 #[cfg(unix)]
-use std::{io, os::unix::net::UnixListener, path::Path};
+use std::{io, os::unix::net::UnixListener};
 
 use support::{ArchiveBuilder, single_pax_member};
 #[cfg(unix)]
@@ -875,6 +876,36 @@ async fn hard_links_require_prior_archive_targets() {
                 .mode()
                 & 0o111,
             0
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_directory_required_hard_link_targets() {
+    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
+    for target in ["a/", "a/.", "a//", "./a/", "a/./", "a/child/.."] {
+        let temp = tempdir().expect("temporary directory should be created");
+        let destination = temp.path().join("out");
+        let mut archive = ArchiveBuilder::new();
+        archive
+            .ustar("a", b'0', b"contents", "", 0o644)
+            .ustar("link", b'1', b"", target, 0o644);
+        let bytes = archive.finish();
+        let result = TarArchive::new(bytes.as_slice())
+            .extract_in(&destination, policy)
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(ExtractError::InvalidLink { path, target: rejected_target, .. })
+                    if path == Path::new("link") && rejected_target == target
+            ),
+            "unexpected extraction result for {target:?}: {result:?}"
+        );
+        assert!(!destination.join("link").exists());
+        assert_eq!(
+            std::fs::read(destination.join("a")).expect("previous target payload should remain"),
+            b"contents"
         );
     }
 }

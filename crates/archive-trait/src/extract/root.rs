@@ -40,7 +40,10 @@ use self::buffered::{
 };
 use super::{
     LinkPolicy,
-    path::{ExtractMember, NormalizedPath, resolve_link_target, validate_symlink_target},
+    path::{
+        ExtractMember, NormalizedPath, has_directory_suffix, resolve_link_target,
+        validate_symlink_target,
+    },
 };
 use crate::{
     ExtractError, MemberPayload,
@@ -487,20 +490,21 @@ impl<E> ExtractionRoot<E> {
     /// all of its hard links observe the replacement.
     pub(super) async fn extract_hard_link<P: MemberPayload<Error = E>>(
         &mut self,
-        member: &ExtractMember,
+        member: ExtractMember,
         size: u64,
         payload: P,
         chunk_buffer: &mut Vec<u8>,
     ) -> Result<(), ExtractError<E>> {
         self.flush_buffered_files().await?;
-        let target_text = member.link_target.clone();
         let target = resolve_link_target(
             member.position,
             "hard-link target",
-            &target_text,
+            &member.link_target,
             &NormalizedPath::default(),
         )?;
-        let reason = if !matches!(
+        let reason = if has_directory_suffix(&member.link_target) {
+            Some("target path suffix requires a directory")
+        } else if !matches!(
             self.entries.state_for_path(&target),
             Some(ExtractedEntry::File)
         ) {
@@ -516,7 +520,7 @@ impl<E> ExtractionRoot<E> {
             return Err(ExtractError::invalid_link(
                 member.position,
                 member.path.to_path_buf(),
-                target_text,
+                member.link_target,
                 reason,
             ));
         }
