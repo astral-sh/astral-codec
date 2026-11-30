@@ -112,14 +112,20 @@ async fn encoded_paths(bytes: &[u8]) -> Vec<String> {
     paths
 }
 
-fn assert_send<T: Send>(value: T) -> T {
-    value
+#[test]
+fn encoding_futures_are_send() {
+    fn assert_send(_: impl Send) {}
+
+    let mut encoder = TarEncoder::new(Vec::new()).builder();
+    assert_send(encoder.add_file("README", b"hello".as_slice(), EntryMetadata::default()));
+    assert_send(encoder.add_directory_all("tree"));
 }
 
 #[tokio::test]
 async fn finishing_into_inner_returns_a_terminated_owned_archive() {
     let mut encoder = TarEncoder::new(Vec::new()).builder();
-    assert_send(encoder.add_file("README", b"hello".as_slice(), EntryMetadata::default()))
+    encoder
+        .add_file("README", b"hello".as_slice(), EntryMetadata::default())
         .await
         .expect("archive entry should be added");
 
@@ -337,7 +343,8 @@ async fn recursive_encoding_round_trips_small_and_large_files() {
 
     let mut bytes = Vec::new();
     let mut encoder = TarEncoder::new(&mut bytes).builder();
-    assert_send(encoder.add_directory_all(&source))
+    encoder
+        .add_directory_all(&source)
         .await
         .expect("directory should be added");
     encoder.finish().await.expect("archive should finish");
