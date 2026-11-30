@@ -11,8 +11,8 @@ use crate::{
     kind::{ExternalAttributes, UnixFileType},
     policy_violation,
     record::{
-        Common, GeneralPurposeFlags, MemberHeader, MemberPayload, PayloadFields, RecordReader,
-        SizeField, array_at, bytes_at, parse_name,
+        Common, GeneralPurposeFlags, MemberHeader, PayloadFields, RecordReader, SizeField,
+        array_at, bytes_at, parse_name,
     },
 };
 
@@ -79,11 +79,13 @@ pub struct CentralDirectoryEntry {
     /// The member's path.
     path: Box<str>,
     /// The extraction version declared by the central directory entry.
-    version_needed: u16,
+    version_needed: u8,
     /// Common (fixed size) metadata in a central directory entry.
     common: Common,
-    /// The CRC and final sizes after resolving ZIP64 sentinels.
-    payload: MemberPayload,
+    /// The checked CRC and sizes after resolving ZIP64 sentinels.
+    crc32: u32,
+    compressed_size: u64,
+    size: u64,
     /// An absolute offset to the central directory entry's corresponding
     /// local file entry.
     ///
@@ -94,15 +96,16 @@ pub struct CentralDirectoryEntry {
     /// prefixed content, so this is always the offset from the start of the
     /// source.
     local_offset: u64,
-    /// The "version made by" field in the central directory entry.
-    made_by: u16,
+    /// The host-system byte from the "version made by" field.
+    host_system: u8,
     /// The central directory entry's raw external file attributes.
     ///
     /// The semantics of this field depend on the system identifier
-    /// within [`Self::made_by`].
+    /// returned by [`Self::host_system`].
     attributes: u32,
     /// Extra data retained for local/central reconciliation.
     extra: CentralExtras,
+    has_zip64: bool,
 }
 
 pub(super) enum BufferedEntry {
@@ -127,17 +130,17 @@ impl CentralDirectoryEntry {
 
     /// Returns the expected CRC-32 of the decoded payload.
     pub fn crc32(&self) -> u32 {
-        self.payload.fields().crc
+        self.crc32
     }
 
     /// Returns the decoded payload length.
     pub fn size(&self) -> u64 {
-        self.payload.fields().uncompressed
+        self.size
     }
 
     /// Returns the encoded payload length, excluding headers and descriptors.
     pub fn compressed_size(&self) -> u64 {
-        self.payload.fields().compressed
+        self.compressed_size
     }
 
     /// Returns the absolute position of the local header.
@@ -149,7 +152,7 @@ impl CentralDirectoryEntry {
     ///
     /// Unrecognized identifiers are preserved as [`HostSystem::Unknown`].
     pub fn host_system(&self) -> HostSystem {
-        HostSystem::from((self.made_by >> 8) as u8)
+        HostSystem::from(self.host_system)
     }
 
     /// Returns the raw external file attributes, whose meaning depends on the host.
@@ -159,7 +162,15 @@ impl CentralDirectoryEntry {
 
     /// Returns the extraction version declared by the central directory entry.
     pub fn version_needed(&self) -> u16 {
-        self.version_needed
+        u16::from(self.version_needed)
+    }
+
+    fn payload_fields(&self) -> PayloadFields {
+        PayloadFields {
+            crc: self.crc32,
+            compressed: self.compressed_size,
+            uncompressed: self.size,
+        }
     }
 
     /// Parses one complete record in the read-ahead window. If it straddles
@@ -203,7 +214,7 @@ impl CentralDirectoryEntry {
         let (name, rest) = variable.split_at(name_length);
         let (raw_extra, comment) = rest.split_at(extra_length);
         let path = parse_name(name, common.flags, position, policy.allow_backslashes)?;
-        let (extra, payload, local_offset) = CentralExtras::parse(
+        let (extra, payload, local_offset, has_zip64) = CentralExtras::parse(
             raw_extra,
             header_fields,
             (offset, disk),
@@ -214,7 +225,7 @@ impl CentralDirectoryEntry {
         )?;
         policy.check_version(
             header_fields.version,
-            header_fields.minimum_version(extra.has_zip64),
+            header_fields.minimum_version(has_zip64),
             position,
         )?;
         if common.method == CompressionMethod::Stored
@@ -236,16 +247,21 @@ impl CentralDirectoryEntry {
             .comments
             .per_member
             .check(comment, Some(common.flags), position)?;
-        budget.charge_member(payload.fields().uncompressed)?;
+        let payload = payload.fields();
+        budget.charge_member(payload.uncompressed)?;
         let entry = Self {
             path: path.into(),
-            version_needed: header_fields.version,
+            // MemberHeader::parse reads and checks the low byte of this field.
+            version_needed: header_fields.version as u8,
             common,
-            payload,
+            crc32: payload.crc,
+            compressed_size: payload.compressed,
+            size: payload.uncompressed,
             local_offset,
-            made_by: u16::from_le_bytes(array_at::<4, 2, _>(header)),
+            host_system: header[5],
             attributes: u32::from_le_bytes(array_at::<38, 4, _>(header)),
             extra,
+            has_zip64,
         };
 
         let mode = (entry.attributes >> ExternalAttributes::UNIX_MODE_SHIFT) as u16;
@@ -395,7 +411,7 @@ impl IndexedEntry {
                     "descriptor member has nonzero local CRC or sizes",
                 ));
             }
-        } else if fields != directory.payload.fields() {
+        } else if fields != directory.payload_fields() {
             return Err(invalid(position, "local and central CRC or sizes disagree"));
         }
 
@@ -406,7 +422,9 @@ impl IndexedEntry {
         }
 
         if has_descriptor {
-            self.check_descriptor(reader, data_end, zip64).await?;
+            // Either header can require the ZIP64 descriptor widths.
+            self.check_descriptor(reader, data_end, zip64 || directory.has_zip64)
+                .await?;
         } else if data_end != boundary {
             return Err(invalid(data_end, "unaccounted bytes after payload"));
         }
@@ -485,7 +503,7 @@ impl IndexedEntry {
             compressed,
             uncompressed,
         };
-        if fields != directory.payload.fields() {
+        if fields != directory.payload_fields() {
             return Err(invalid(
                 position,
                 "data descriptor disagrees with central header",

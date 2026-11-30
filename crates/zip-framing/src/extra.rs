@@ -142,7 +142,6 @@ struct Extras<'a> {
 pub(crate) struct CentralExtras {
     /// ZIP64 alone needs no copy once its values have been resolved.
     bytes: Box<[u8]>,
-    pub(crate) has_zip64: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -160,7 +159,7 @@ impl CentralExtras {
         comment: &[u8],
         policy: ExtraFieldPolicy,
         position: u64,
-    ) -> Result<(Self, MemberPayload, u64), Error> {
+    ) -> Result<(Self, MemberPayload, u64, bool), Error> {
         let extras = Extras::parse(bytes, Header::Central, policy, position)?;
         let (offset, disk) = location;
         let (fields, local_offset) = extras.central_payload(header, offset, disk, position)?;
@@ -172,9 +171,8 @@ impl CentralExtras {
             } else {
                 bytes.into()
             },
-            has_zip64: extras.zip64.is_some(),
         };
-        Ok((central, payload, local_offset))
+        Ok((central, payload, local_offset, extras.zip64.is_some()))
     }
 
     /// Checks local extras under the same policy and reconciles them with this header.
@@ -190,8 +188,7 @@ impl CentralExtras {
         let extras = Extras::parse(bytes, Header::Local, policy, position)?;
         let payload = extras.local_payload(header, allow_redundant_zip64_sizes, position)?;
         extras.validate(path, None, policy, position)?;
-        // A descriptor uses ZIP64 widths if either header has ZIP64 extra values.
-        let zip64 = extras.zip64.is_some() || self.has_zip64;
+        let zip64 = extras.zip64.is_some();
         let unix_data = extras.resolve(self, policy, position)?;
         Ok((payload, zip64, unix_data))
     }
