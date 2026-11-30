@@ -112,6 +112,15 @@ async fn encoded_paths(bytes: &[u8]) -> Vec<String> {
     paths
 }
 
+#[test]
+fn encoding_futures_are_send() {
+    fn assert_send(_: impl Send) {}
+
+    let mut encoder = TarEncoder::new(Vec::new()).builder();
+    assert_send(encoder.add_file("README", b"hello".as_slice(), EntryMetadata::default()));
+    assert_send(encoder.add_directory_all("tree"));
+}
+
 #[tokio::test]
 async fn finishing_into_inner_returns_a_terminated_owned_archive() {
     let mut encoder = TarEncoder::new(Vec::new()).builder();
