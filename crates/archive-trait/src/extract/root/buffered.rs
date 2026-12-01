@@ -12,7 +12,7 @@ use std::{
 use cap_std::fs::{Dir, File as CapFile, Metadata};
 
 use super::{
-    DirectoryHandles, EntryId, FileOpenMode, entry_capability, metadata_is_link,
+    DirectoryHandles, EntryId, FileOpenMode, ROOT_ENTRY, entry_capability, metadata_is_link,
     remove_directory_error, remove_file_or_symlink,
 };
 use crate::ExtractError;
@@ -93,7 +93,8 @@ pub(super) fn write_buffered_files(
 ) -> BufferedBatchResult {
     let mut buffers = Vec::new();
     let mut error = None;
-    for operation in operations {
+    let mut operations = operations.into_iter().peekable();
+    while let Some(operation) = operations.next() {
         let execute = error.is_none() && !cancellation.load(Ordering::Acquire);
         match operation {
             BufferedOperation::Directory {
@@ -118,6 +119,15 @@ pub(super) fn write_buffered_files(
                 if execute {
                     handles.remove(file.entry);
                     let path = Path::new(file.path.as_ref());
+                    // Reopen an evicted parent when the next file can reuse it.
+                    if file.parent != ROOT_ENTRY
+                        && handles.get(file.parent).is_none()
+                        && matches!(operations.peek(), Some(BufferedOperation::File(next)) if next.parent == file.parent)
+                        && let Some(parent) = path.parent()
+                        && let Ok(directory) = root.open_dir(parent)
+                    {
+                        handles.insert(file.parent, ROOT_ENTRY, Arc::new(directory));
+                    }
                     let (directory, relative_path) =
                         entry_capability(&root, &handles, path, file.parent);
                     if let Err(source) = write_buffered_file(

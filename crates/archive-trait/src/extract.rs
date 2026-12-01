@@ -6,7 +6,9 @@
 mod path;
 mod root;
 
-use std::path::Path;
+use std::{future::poll_fn, path::Path, pin::pin, sync::Arc, task::Poll};
+
+use tokio::sync::Notify;
 
 use self::{path::decode_member, root::ExtractionRoot};
 use super::*;
@@ -151,12 +153,18 @@ pub(crate) async fn extract<A: Archive>(
     destination: &Path,
     policy: ExtractPolicy,
 ) -> Result<(), ExtractError<A::Error>> {
-    let mut root = ExtractionRoot::<A::Error>::open(destination, policy.allow_overwrites).await?;
+    let write_failed = Arc::new(Notify::new());
+    let mut root = ExtractionRoot::<A::Error>::open(
+        destination,
+        policy.allow_overwrites,
+        Arc::clone(&write_failed),
+    )
+    .await?;
     // Scratch space reused for each payload read and streamed directly for large files.
     let mut chunk_buffer = Vec::new();
     // Complete small-file contents, buffered so payload validation precedes file creation.
     let mut buffered_payload = Vec::new();
-    let result: Result<(), ExtractError<A::Error>> = async {
+    let read_members = async {
         while let Some(member) = members.next().await.map_err(ExtractError::Archive)? {
             check_member_policy(&member, policy)?;
             let decoded = decode_member(&member, policy)?;
@@ -197,8 +205,20 @@ pub(crate) async fn extract<A: Archive>(
             }
         }
         Ok(())
-    }
-    .await;
+    };
+    let result = {
+        let mut read_members = pin!(read_members);
+        let mut write_failed = pin!(write_failed.notified());
+        poll_fn(|context| {
+            // Stop reading even if the source is stalled. Flushing below
+            // retrieves the writer's error and discards the later batch.
+            if write_failed.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            read_members.as_mut().poll(context)
+        })
+        .await
+    };
     // Commit earlier validated files before reporting a later member error.
     root.flush_buffered_files().await?;
     result?;

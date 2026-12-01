@@ -24,7 +24,12 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, File as CapFile, Metadata, OpenOptions},
 };
-use tokio::{fs::File, io::AsyncWriteExt};
+use tokio::{
+    fs::File,
+    io::{AsyncWriteExt, BufWriter},
+    sync::Notify,
+    task::JoinHandle,
+};
 #[cfg(windows)]
 use {
     cap_std::fs::MetadataExt as _,
@@ -36,7 +41,8 @@ use {
 };
 
 use self::buffered::{
-    BufferedFile, BufferedFileReplacement, BufferedOperation, write_buffered_files,
+    BufferedBatchResult, BufferedFile, BufferedFileReplacement, BufferedOperation,
+    write_buffered_files,
 };
 use super::{
     LinkPolicy,
@@ -85,7 +91,9 @@ const SYMLINK_RESOLUTION_LIMIT_EXCEEDED: &str =
 // Small files are validated in memory and written in one blocking task.
 const BUFFERED_PAYLOAD_MAX_BYTES: usize = 1024 * 1024;
 
-// Bound read-ahead while amortizing blocking-pool handoffs across small files.
+// Start writing early, then amortize handoffs with larger batches. At most one
+// batch is writing and one is being filled.
+const FIRST_BUFFERED_BATCH_MAX_OPERATIONS: usize = 8;
 const BUFFERED_BATCH_MAX_OPERATIONS: usize = 64;
 const BUFFERED_FILE_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -254,10 +262,14 @@ pub(super) struct ExtractionRoot<E> {
     buffered_operations: Vec<BufferedOperation>,
     /// Total payload size retained by [`Self::buffered_operations`].
     buffered_file_bytes: usize,
+    /// Ordered writes for the preceding batch while the next one is decoded.
+    buffered_file_task: Option<JoinHandle<BufferedBatchResult>>,
     /// Initialized payload allocations recycled after each completed batch.
     buffered_file_buffers: Vec<Vec<u8>>,
     /// Signals an in-flight blocking batch when the extraction future is dropped.
     buffered_file_cancellation: Arc<AtomicBool>,
+    /// Wakes the extraction future if a write fails while the reader is stalled.
+    buffered_write_failed: Arc<Notify>,
     /// Associates filesystem failures with the archive error type without owning it.
     error: PhantomData<fn() -> E>,
 }
@@ -293,8 +305,11 @@ async fn write_payload<P: MemberPayload>(
     mut payload: P,
     chunk_buffer: &mut Vec<u8>,
     path: &NormalizedPath,
-    mut file: File,
+    file: File,
 ) -> Result<(), ExtractError<P::Error>> {
+    // Codecs can yield shorter chunks than requested. Coalesce those chunks
+    // before handing writes to the blocking pool.
+    let mut file = BufWriter::with_capacity(STREAMING_PAYLOAD_CHUNK_BYTES, file);
     let result = loop {
         match payload
             .next_chunk(chunk_buffer, STREAMING_PAYLOAD_CHUNK_BYTES)
@@ -307,7 +322,7 @@ async fn write_payload<P: MemberPayload>(
             Err(error) => break Err(ExtractError::Archive(error)),
         }
     };
-    // A queued write must finish even if reading the next chunk failed.
+    // Finish writing the validated prefix even if reading the next chunk failed.
     file.flush()
         .await
         .map_err(|source| ExtractError::filesystem("flush file", path.to_path_buf(), source))?;
@@ -321,6 +336,7 @@ impl<E> ExtractionRoot<E> {
     pub(super) async fn open(
         requested: &Path,
         allow_overwrites: bool,
+        buffered_write_failed: Arc<Notify>,
     ) -> Result<Self, ExtractError<E>> {
         // Ignore trailing separators and `.` on named directories so the
         // symlink check sees the entry itself. Keep roots such as `//` intact.
@@ -365,8 +381,10 @@ impl<E> ExtractionRoot<E> {
             pending_symlink_bytes: 0,
             buffered_operations: Vec::new(),
             buffered_file_bytes: 0,
+            buffered_file_task: None,
             buffered_file_buffers: Vec::new(),
             buffered_file_cancellation: Arc::new(AtomicBool::new(false)),
+            buffered_write_failed,
             error: PhantomData,
         })
     }
@@ -687,7 +705,7 @@ impl<E> ExtractionRoot<E> {
             && self.buffered_file_bytes.saturating_add(contents.len())
                 > BUFFERED_FILE_BATCH_MAX_BYTES
         {
-            self.flush_buffered_files().await?;
+            self.start_buffered_batch().await?;
         }
         let replacement = if !self.can_replace(entry) {
             BufferedFileReplacement::Disallowed
@@ -707,10 +725,8 @@ impl<E> ExtractionRoot<E> {
                 replacement,
             }));
         self.entries.set_state(entry, ExtractedEntry::File);
-        if self.buffered_operations.len() >= BUFFERED_BATCH_MAX_OPERATIONS
-            || self.buffered_file_bytes >= BUFFERED_FILE_BATCH_MAX_BYTES
-        {
-            self.flush_buffered_files().await?;
+        if self.buffered_batch_is_full() {
+            self.start_buffered_batch().await?;
         }
         if let Some(buffer) = self.buffered_file_buffers.pop() {
             Ok(buffer)
@@ -719,20 +735,52 @@ impl<E> ExtractionRoot<E> {
         }
     }
 
+    fn buffered_batch_is_full(&self) -> bool {
+        let max_operations = if self.buffered_file_task.is_some() {
+            BUFFERED_BATCH_MAX_OPERATIONS
+        } else {
+            FIRST_BUFFERED_BATCH_MAX_OPERATIONS
+        };
+        self.buffered_operations.len() >= max_operations
+            || self.buffered_file_bytes >= BUFFERED_FILE_BATCH_MAX_BYTES
+    }
+
     pub(super) async fn flush_buffered_files(&mut self) -> Result<(), ExtractError<E>> {
-        if self.buffered_operations.is_empty() {
+        self.start_buffered_batch().await?;
+        self.finish_buffered_batch().await
+    }
+
+    async fn start_buffered_batch(&mut self) -> Result<(), ExtractError<E>> {
+        let previous = self.finish_buffered_batch().await;
+        self.buffered_file_bytes = 0;
+        // If an earlier write failed, drop the later operations without starting them.
+        let operations = mem::take(&mut self.buffered_operations);
+        previous?;
+        if operations.is_empty() {
             return Ok(());
         }
-        self.buffered_file_bytes = 0;
-        let operations = mem::take(&mut self.buffered_operations);
         let directory = Arc::clone(&self.directory);
         let handles = mem::take(&mut self.directory_handles);
         let cancellation = Arc::clone(&self.buffered_file_cancellation);
-        let result = tokio::task::spawn_blocking(move || {
-            write_buffered_files(directory, handles, operations, &cancellation)
-        })
-        .await
-        .map_err(ExtractError::<E>::BlockingTask)?;
+        let write_failed = Arc::clone(&self.buffered_write_failed);
+        self.buffered_file_task = Some(tokio::task::spawn_blocking(move || {
+            let result = write_buffered_files(directory, handles, operations, &cancellation);
+            if result.error.is_some() {
+                write_failed.notify_one();
+            }
+            result
+        }));
+        Ok(())
+    }
+
+    async fn finish_buffered_batch(&mut self) -> Result<(), ExtractError<E>> {
+        let Some(task) = self.buffered_file_task.as_mut() else {
+            return Ok(());
+        };
+        // Keep the handle if a write failure interrupts the read loop during this wait.
+        let result = task.await;
+        self.buffered_file_task = None;
+        let result = result.map_err(ExtractError::<E>::BlockingTask)?;
         self.directory_handles = result.handles;
         for mut buffer in result.buffers {
             buffer.clear();
@@ -768,8 +816,8 @@ impl<E> ExtractionRoot<E> {
                         end,
                     });
                     self.entries.set_state(entry, ExtractedEntry::Directory);
-                    if self.buffered_operations.len() >= BUFFERED_BATCH_MAX_OPERATIONS {
-                        self.flush_buffered_files().await?;
+                    if self.buffered_batch_is_full() {
+                        self.start_buffered_batch().await?;
                     }
                 }
             }
