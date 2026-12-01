@@ -344,25 +344,28 @@ impl IndexedEntry {
         let directory = &self.directory;
         let boundary = self.boundary;
         let position = directory.local_offset;
-        let mut header = [0; size::LOCAL];
-        reader.read_at(position, &mut header, boundary).await?;
-        if u32::from_le_bytes(array_at::<0, 4, _>(&header)) != signature::LOCAL {
+        let window = reader.read_window(position, size::LOCAL, boundary).await?;
+        let (header, variable) = window
+            .split_first_chunk::<{ size::LOCAL }>()
+            .ok_or_else(|| invalid(position, "truncated local header"))?;
+        if u32::from_le_bytes(array_at::<0, 4, _>(header)) != signature::LOCAL {
             return Err(invalid(position, "invalid local header signature"));
         }
 
         let header_fields =
-            MemberHeader::parse(&array_at::<4, { MemberHeader::SIZE }, _>(&header), position)?;
-        let name_length = usize::from(u16::from_le_bytes(array_at::<26, 2, _>(&header)));
-        let extra_length = usize::from(u16::from_le_bytes(array_at::<28, 2, _>(&header)));
+            MemberHeader::parse(&array_at::<4, { MemberHeader::SIZE }, _>(header), position)?;
+        let name_length = usize::from(u16::from_le_bytes(array_at::<26, 2, _>(header)));
+        let extra_length = usize::from(u16::from_le_bytes(array_at::<28, 2, _>(header)));
         budget.charge_metadata((size::LOCAL + name_length + extra_length) as u64)?;
 
-        let variable = reader
-            .read_slice(
-                position + size::LOCAL as u64,
-                name_length + extra_length,
-                boundary,
-            )
-            .await?;
+        let variable_length = name_length + extra_length;
+        let variable = if let Some(bytes) = variable.get(..variable_length) {
+            bytes
+        } else {
+            &reader
+                .read_window(position + size::LOCAL as u64, variable_length, boundary)
+                .await?[..variable_length]
+        };
 
         // Equal bytes inherit the directory's UTF-8 and filename validation.
         // Header agreement below also requires identical encoding flags.
