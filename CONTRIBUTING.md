@@ -97,6 +97,14 @@ cargo bench -p zip-codec --bench wheel_corpus --locked
 ```
 
 Set `WHEEL_CORPUS_DIR` to override the default cache in `target/wheel-corpus`.
+Run just the `zip-codec` file-backed extraction cases with:
+
+```shell
+cargo bench -p zip-codec --bench wheel_corpus --locked -- extract_file_backed
+```
+
+Each sample opens a warm wheel with `tokio::fs::File` and extracts into a
+fresh directory. Output verification and cleanup run outside the measurement.
 
 ### CodSpeed
 
@@ -107,6 +115,8 @@ changes in pull requests and pushes to `main`, and supports manual runs:
   `zip-codec --bench codec`: CPU simulation on GitHub-hosted Linux runners.
 - `tar-codec --bench comparison`: walltime on CodSpeed Graviton macro runners,
   including filesystem operations.
+- `zip-codec --bench wheel_corpus`: file-backed extraction of the pinned PyPI
+  wheels on CodSpeed Graviton macro runners.
 
 Simulation estimates CPU cost, not elapsed time; compare results within the same
 mode.

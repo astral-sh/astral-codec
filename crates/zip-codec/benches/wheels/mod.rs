@@ -70,6 +70,7 @@ pub(super) struct Entry {
 }
 
 pub(super) struct Fixture {
+    pub(super) path: PathBuf,
     pub(super) bytes: Vec<u8>,
     pub(super) entries: Vec<Entry>,
     pub(super) payload_bytes: u64,
@@ -82,7 +83,8 @@ impl Fixture {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/wheel-corpus")
             });
-        let bytes = fs::read(root.join(format!("{}.whl", case.name)))
+        let path = root.join(format!("{}.whl", case.name));
+        let bytes = fs::read(&path)
             .expect("wheel missing; run: uv run --locked crates/zip-codec/benches/wheels/fetch.py");
         let mut archive = ZipArchive::new(Cursor::new(&bytes)).expect("pinned wheel should open");
         let entries: Vec<_> = (0..archive.len())
@@ -101,6 +103,7 @@ impl Fixture {
             .collect();
         let payload_bytes = entries.iter().map(|entry| entry.size).sum();
         Self {
+            path,
             bytes,
             entries,
             payload_bytes,
