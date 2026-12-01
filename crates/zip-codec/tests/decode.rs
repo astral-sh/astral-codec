@@ -10,7 +10,10 @@ use std::{
 
 use crc32fast::hash as crc32;
 use flate2::{Compression, write::DeflateEncoder};
-use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt, ReadBuf};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncSeek, AsyncSeekExt, ReadBuf},
+};
 use zip::{ZipWriter, write::FullFileOptions};
 use zip_codec::{
     Archive, CompressionMethod, EntryKind as DecodedEntryKind, ExtractError, LimitExceeded, Member,
@@ -791,18 +794,23 @@ async fn cancellation_after_partial_io_poisoning_prevents_resume() -> TestResult
 
 #[tokio::test]
 async fn extracts_deflate_with_a_data_descriptor_by_default() -> TestResult {
-    let destination = tempfile::tempdir()?;
-    let bytes = include_bytes!("fixtures/extract.zip");
-    ZipArchive::open(Cursor::new(bytes))
-        .await?
-        .extract_in(destination.path(), ExtractPolicy::default())
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source.zip");
+    std::fs::write(&source, include_bytes!("fixtures/extract.zip"))?;
+    let mut file = File::open(source).await?;
+    // Force short reads so seeking back from the descriptor to the payload
+    // crosses a read-ahead window.
+    file.set_max_buf_size(32);
+    let mut archive = ZipArchive::open(file).await?;
+
+    // Leave a seek pending on the source before extraction takes ownership.
+    Pin::new(archive.reader_mut().await?).start_seek(SeekFrom::Start(17))?;
+    let destination = directory.path().join("out");
+    archive
+        .extract_in(&destination, ExtractPolicy::default())
         .await?;
 
-    assert_eq!(
-        std::fs::read(destination.path().join("nested/file"))?,
-        b"payload"
-    );
-
+    assert_eq!(std::fs::read(destination.join("nested/file"))?, b"payload");
     Ok(())
 }
 

@@ -2013,6 +2013,7 @@ async fn respects_directory_order_but_rejects_shared_or_unindexed_local_members(
     });
     let mut index = Index::read_with_policy(&mut source, policy).await?;
     assert!(index.try_clone().is_none());
+    assert_eq!(index.sequential_local_end(), None);
 
     let entries: &[IndexedEntry] = index.entries();
     let directory: &CentralDirectoryEntry = entries[0].directory();
@@ -2075,6 +2076,7 @@ async fn respects_directory_order_but_rejects_shared_or_unindexed_local_members(
         }) if position == (central + first.end - first.central) as u64
     ));
     let mut ordered = Index::read_with_policy(&mut source, all_features()).await?;
+    assert_eq!(ordered.sequential_local_end(), Some(central as u64));
     assert_eq!(ordered.entries()[0].record_range(), 0..first.central as u64);
     assert_eq!(
         ordered.entries()[1].record_range(),

@@ -14,6 +14,7 @@
 pub mod decode;
 pub mod encode;
 mod payload;
+mod read_ahead;
 
 pub use archive_trait::{
     Archive, ArchiveBuilder, BuildError, Builder, EntryMetadata, ExtractError,

@@ -148,7 +148,9 @@ impl LinkPolicy {
 }
 
 /// Extracts a member stream into `destination` under the shared extraction policy.
-pub(crate) async fn extract<A: Archive>(
+/// Archive implementations that prepare their input can call this from
+/// [`Archive::extract_in`].
+pub async fn extract<A: Archive>(
     mut members: Members<A>,
     destination: &Path,
     policy: ExtractPolicy,
