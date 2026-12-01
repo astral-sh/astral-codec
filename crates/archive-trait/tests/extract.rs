@@ -1,6 +1,6 @@
 pub mod support;
 
-use std::{collections::VecDeque, io::Read as _, path::Path, sync::mpsc};
+use std::{collections::VecDeque, io::Read as _, path::Path, sync::mpsc, time::Duration};
 #[cfg(unix)]
 use std::{env, fs::File, os::unix::fs::PermissionsExt as _, process::Command};
 
@@ -20,6 +20,7 @@ struct GatedArchive {
     root_opened: Option<oneshot::Sender<()>>,
     resume: Option<oneshot::Receiver<()>>,
     last_member: Option<oneshot::Sender<()>>,
+    resume_at_end: Option<oneshot::Receiver<()>>,
 }
 
 impl Archive for GatedArchive {
@@ -49,7 +50,14 @@ impl Archive for GatedArchive {
         }
         match entry {
             Some(entry) => entry.map(Some),
-            None => Ok(None),
+            None => {
+                if let Some(resume) = self.resume_at_end.take()
+                    && resume.await.is_err()
+                {
+                    return Err(TestError);
+                }
+                Ok(None)
+            }
         }
     }
 }
@@ -373,6 +381,17 @@ async fn payload_errors_flush_prior_files_before_returning() {
         b"kept"
     );
     assert!(!destination.join("invalid").exists());
+
+    let large = patterned_payload(STREAMING_PAYLOAD_BYTES);
+    let result = TestArchive::new([entry::invalid_file("invalid-large", large.clone())])
+        .extract_in(&destination, ExtractPolicy::default())
+        .await;
+
+    assert!(matches!(result, Err(ExtractError::Archive(_))));
+    assert_eq!(
+        std::fs::read(destination.join("invalid-large")).expect("validated chunks should remain"),
+        large
+    );
 }
 
 #[cfg(unix)]
@@ -459,19 +478,20 @@ async fn rejects_invalid_destinations_unsafe_special_and_colliding_members() {
         Err(ExtractError::PathCollision { path }) if path == Path::new("file")
     ));
 
-    // A parent-directory failure in a batch must preserve earlier files and
-    // prevent every later write, including files outside the blocked parent.
+    // A parent-directory failure must preserve earlier files and discard the
+    // following batch, even if its files have already been buffered.
     let destination = temp.path().join("parent-collision");
     std::fs::create_dir_all(destination.join("nested")).expect("directory should be created");
     let blocked = Path::new("nested").join("文件");
     std::fs::write(destination.join(&blocked), b"ambient").expect("parent file should be written");
-    let result = TestArchive::new([
+    let members = [
         entry::file("before", b"kept"),
         entry::file("nested/文件/child", b"invalid"),
-        entry::file("after", b"not written"),
-    ])
-    .extract_in(&destination, ExtractPolicy::default())
-    .await;
+    ];
+    let following = (0..128).map(|index| entry::file(&format!("after-{index}"), b"not written"));
+    let result = TestArchive::new(members.into_iter().chain(following))
+        .extract_in(&destination, ExtractPolicy::default())
+        .await;
     assert!(matches!(result, Err(ExtractError::PathCollision { path }) if path == blocked));
     assert_eq!(
         std::fs::read(destination.join("before")).expect("prior file should remain"),
@@ -481,21 +501,64 @@ async fn rejects_invalid_destinations_unsafe_special_and_colliding_members() {
         std::fs::read(destination.join(blocked)).expect("parent file should remain"),
         b"ambient"
     );
-    assert!(!destination.join("after").exists());
+    assert_eq!(
+        std::fs::read_dir(&destination)
+            .expect("destination should be readable")
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn archive_errors_flush_prior_buffered_files() {
+    const FILE_COUNT: usize = 32;
     let temp = tempdir().expect("temporary directory should be created");
     let destination = temp.path().join("partial");
-    let result = TestArchive::new([entry::file("created", b"kept"), entry::error()])
+    // Leave one batch in flight and more validated files waiting to be written.
+    let files = (0..FILE_COUNT).map(|index| entry::file(&format!("created-{index}"), b"kept"));
+    let result = TestArchive::new(files.chain([entry::error()]))
         .extract_in(&destination, ExtractPolicy::default())
         .await;
 
     assert!(matches!(result, Err(ExtractError::Archive(_))));
-    assert_eq!(
-        std::fs::read(destination.join("created")).expect("created file should remain"),
-        b"kept"
+    for index in 0..FILE_COUNT {
+        assert_eq!(
+            std::fs::read(destination.join(format!("created-{index}")))
+                .expect("created file should remain"),
+            b"kept"
+        );
+    }
+}
+
+#[tokio::test]
+async fn buffered_write_failure_interrupts_a_stalled_reader() {
+    let temp = tempdir().expect("temporary directory should be created");
+    std::fs::write(temp.path().join("blocked"), b"ambient").expect("parent file should be written");
+    let (resume, wait) = oneshot::channel();
+    let archive = GatedArchive {
+        entries: [entry::file("blocked/child", b"invalid")]
+            .into_iter()
+            .chain((0..63).map(|index| entry::file(&format!("after-{index}"), b"contents")))
+            .collect(),
+        root_opened: None,
+        resume: None,
+        last_member: None,
+        resume_at_end: Some(wait),
+    };
+    // Release the reader on timeout so a regression fails the test instead of hanging.
+    let (finished, completion) = mpsc::channel();
+    let timeout = tokio::task::spawn_blocking(move || {
+        let completed = completion.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(resume);
+        completed
+    });
+    let result = archive
+        .extract_in(temp.path(), ExtractPolicy::default())
+        .await;
+    let _ = finished.send(());
+    assert!(timeout.await.expect("timeout should complete"));
+    assert!(
+        matches!(result, Err(ExtractError::PathCollision { path }) if path == Path::new("blocked"))
     );
 }
 
@@ -513,6 +576,7 @@ fn cancelling_extraction_stops_pending_buffered_files() {
         root_opened: Some(root_opened_sender),
         resume: Some(resume_receiver),
         last_member: Some(last_member_sender),
+        resume_at_end: None,
     };
     let extraction_destination = destination.clone();
 
