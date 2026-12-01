@@ -10,7 +10,10 @@ use std::{
 
 use crc32fast::hash as crc32;
 use flate2::{Compression, write::DeflateEncoder};
-use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt, ReadBuf};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncSeek, AsyncSeekExt, ReadBuf},
+};
 use zip::{ZipWriter, write::FullFileOptions};
 use zip_codec::{
     Archive, CompressionMethod, EntryKind as DecodedEntryKind, ExtractError, LimitExceeded, Member,
@@ -21,7 +24,7 @@ use zip_codec::{
         DecodeError, DecodePolicy, ExtraFieldPolicy, ExtraHeaderId, IndexPolicyViolation, Limits,
         ZipArchive,
     },
-    extract::ExtractPolicy,
+    extract::{ExtractPolicy, LinkPolicy, SymlinkPolicy},
 };
 use zip_framing::{
     Error as FrameError, HostSystem,
@@ -803,6 +806,36 @@ async fn extracts_deflate_with_a_data_descriptor_by_default() -> TestResult {
         b"payload"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn extracts_after_a_descriptor_seek_beyond_the_read_ahead_window() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source.zip");
+    std::fs::write(&source, include_bytes!("fixtures/stored-descriptor.zip"))?;
+    let mut file = File::open(source).await?;
+    file.set_max_buf_size(96 * 1024);
+    let mut archive = ZipArchive::open_with_policy(
+        file,
+        DecodePolicy::default().allow_stored_data_descriptors(true),
+    )
+    .await?;
+
+    // Leave a seek pending on the source before extraction takes ownership.
+    Pin::new(archive.reader_mut().await?).start_seek(SeekFrom::Start(17))?;
+    let destination = directory.path().join("out");
+    let policy = ExtractPolicy::default()
+        .link_policy(LinkPolicy::default().symlink_policy(SymlinkPolicy::Skip));
+    archive.extract_in(&destination, policy).await?;
+
+    // The descriptor follows the 140,000-byte payload. Reading the payload
+    // requires seeking back across a window before continuing to later files.
+    assert_eq!(
+        std::fs::read(destination.join("directory/file"))?,
+        b"hello ZIP\n".repeat(14_000)
+    );
+    assert_eq!(std::fs::read(destination.join("café"))?, b"UTF-8 filename");
     Ok(())
 }
 

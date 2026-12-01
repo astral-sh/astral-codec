@@ -1,8 +1,14 @@
 //! ZIP member projection and seekable archive access.
 
-use std::io::{self, SeekFrom};
+use std::{
+    io::{self, SeekFrom},
+    path::Path,
+};
 
-use archive_trait::{Archive, Member, MemberMetadata, MemberPayload, SpecialKind};
+use archive_trait::{
+    Archive, ExtractError, Member, MemberMetadata, MemberPayload, SpecialKind,
+    extract::ExtractPolicy,
+};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt};
 use zip_framing::{Entry, EntryKind, Index, IndexPolicy, IndexedEntry};
@@ -13,6 +19,7 @@ pub use zip_framing::{
 };
 
 use crate::payload::{CHUNK_SIZE, Payload};
+use crate::read_ahead::ReadAhead;
 
 /// An indexed ZIP archive over an immutable, seekable source.
 ///
@@ -349,6 +356,28 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Archive for ZipArchive<R> {
 
     async fn next_member(&mut self) -> Result<Option<Member<Self::Payload<'_>>>, Self::Error> {
         self.member(self.state.next).await
+    }
+
+    async fn extract_in<P: AsRef<Path>>(
+        self,
+        destination: P,
+        policy: ExtractPolicy,
+    ) -> Result<(), ExtractError<Self::Error>> {
+        let entries = self.state.index.entries();
+        // Only read ahead when starting at the beginning in physical order.
+        // Otherwise extraction must resume the existing payload or seek among
+        // records in central-directory order.
+        if !self.poisoned
+            && self.state.active.is_none()
+            && let Some(last) = entries.last()
+            && entries.is_sorted_by_key(|entry| entry.directory().position())
+        {
+            let reader = ReadAhead::new(self.state.reader, last.record_range().end);
+            let archive = ZipArchive::from_index(reader, self.state.index);
+            archive.members().extract_in(destination, policy).await
+        } else {
+            self.members().extract_in(destination, policy).await
+        }
     }
 }
 
