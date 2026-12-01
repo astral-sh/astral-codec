@@ -13,7 +13,7 @@ use divan::{
     counter::{BytesCount, ItemsCount},
 };
 use tempfile::tempdir;
-use tokio::runtime::Runtime;
+use tokio::{fs::File, runtime::Runtime};
 use zip::ZipArchive as SyncZipArchive;
 use zip_codec::{Archive, Member, ZipArchive, extract::ExtractPolicy};
 
@@ -269,10 +269,39 @@ fn decode(bencher: Bencher, case: &Case) {
 fn extract(bencher: Bencher, case: &Case) {
     let runtime = runtime();
     let fixture = Fixture::load(case);
-    // Verify the selected extractor outside timing, including explicit dirs.
+    bench_extraction(bencher, &fixture, |destination| {
+        extract_wheel(&fixture, case.implementation, destination, &runtime);
+    });
+}
+
+#[divan::bench(
+    args = cases().filter(|case| matches!(case.implementation, Implementation::ZipCodec)),
+    sample_size = 1,
+    sample_count = 30,
+)]
+fn extract_file_backed(bencher: Bencher, case: &Case) {
+    let runtime = runtime();
+    let fixture = Fixture::load(case);
+    bench_extraction(bencher, &fixture, |destination| {
+        runtime.block_on(async {
+            let file = File::open(&fixture.path)
+                .await
+                .expect("wheel file should open");
+            ZipArchive::open(file)
+                .await
+                .expect("zip-codec should open wheel")
+                .extract_in(destination, ExtractPolicy::default())
+                .await
+                .expect("zip-codec should extract wheel");
+        });
+    });
+}
+
+fn bench_extraction(bencher: Bencher, fixture: &Fixture, extract: impl Fn(&Path)) {
+    // Verify paths, sizes, and CRCs before collecting samples.
     let check = tempdir().expect("temporary verification directory");
     let destination = check.path().join("out");
-    extract_wheel(&fixture, case.implementation, &destination, &runtime);
+    extract(&destination);
     for entry in &fixture.entries {
         let path = destination.join(&entry.path);
         if entry.directory {
@@ -290,12 +319,7 @@ fn extract(bencher: Bencher, case: &Case) {
         .counter(BytesCount::new(fixture.payload_bytes))
         .with_inputs(|| tempdir().expect("temporary extraction directory"))
         .bench_local_refs(|temp| {
-            extract_wheel(
-                &fixture,
-                case.implementation,
-                &temp.path().join("out"),
-                &runtime,
-            );
+            extract(&temp.path().join("out"));
         });
 }
 
