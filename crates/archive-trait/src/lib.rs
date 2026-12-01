@@ -239,17 +239,6 @@ impl<A: Archive> Members<A> {
             .await?
             .map(|member| member.map_payload(LentPayload::new)))
     }
-
-    /// Securely extracts the remaining members under the supplied policy.
-    /// See [`Archive::extract_in`] for the extraction guarantees.
-    #[cfg(feature = "fs")]
-    pub async fn extract_in<P: AsRef<Path>>(
-        self,
-        destination: P,
-        policy: extract::ExtractPolicy,
-    ) -> Result<(), ExtractError<A::Error>> {
-        extract::extract(self, destination.as_ref(), policy).await
-    }
 }
 
 /// A one-pass archive that can enumerate and extract format-neutral members.
@@ -324,7 +313,7 @@ pub trait Archive: Sized {
         destination: P,
         policy: extract::ExtractPolicy,
     ) -> Result<(), ExtractError<Self::Error>> {
-        self.members().extract_in(destination, policy).await
+        extract::extract(self.members(), destination.as_ref(), policy).await
     }
 }
 

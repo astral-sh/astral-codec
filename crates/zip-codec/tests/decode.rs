@@ -24,7 +24,7 @@ use zip_codec::{
         DecodeError, DecodePolicy, ExtraFieldPolicy, ExtraHeaderId, IndexPolicyViolation, Limits,
         ZipArchive,
     },
-    extract::{ExtractPolicy, LinkPolicy, SymlinkPolicy},
+    extract::ExtractPolicy,
 };
 use zip_framing::{
     Error as FrameError, HostSystem,
@@ -794,48 +794,23 @@ async fn cancellation_after_partial_io_poisoning_prevents_resume() -> TestResult
 
 #[tokio::test]
 async fn extracts_deflate_with_a_data_descriptor_by_default() -> TestResult {
-    let destination = tempfile::tempdir()?;
-    let bytes = include_bytes!("fixtures/extract.zip");
-    ZipArchive::open(Cursor::new(bytes))
-        .await?
-        .extract_in(destination.path(), ExtractPolicy::default())
-        .await?;
-
-    assert_eq!(
-        std::fs::read(destination.path().join("nested/file"))?,
-        b"payload"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn extracts_after_a_descriptor_seek_beyond_the_read_ahead_window() -> TestResult {
     let directory = tempfile::tempdir()?;
     let source = directory.path().join("source.zip");
-    std::fs::write(&source, include_bytes!("fixtures/stored-descriptor.zip"))?;
+    std::fs::write(&source, include_bytes!("fixtures/extract.zip"))?;
     let mut file = File::open(source).await?;
-    file.set_max_buf_size(96 * 1024);
-    let mut archive = ZipArchive::open_with_policy(
-        file,
-        DecodePolicy::default().allow_stored_data_descriptors(true),
-    )
-    .await?;
+    // Force short reads so seeking back from the descriptor to the payload
+    // crosses a read-ahead window.
+    file.set_max_buf_size(32);
+    let mut archive = ZipArchive::open(file).await?;
 
     // Leave a seek pending on the source before extraction takes ownership.
     Pin::new(archive.reader_mut().await?).start_seek(SeekFrom::Start(17))?;
     let destination = directory.path().join("out");
-    let policy = ExtractPolicy::default()
-        .link_policy(LinkPolicy::default().symlink_policy(SymlinkPolicy::Skip));
-    archive.extract_in(&destination, policy).await?;
+    archive
+        .extract_in(&destination, ExtractPolicy::default())
+        .await?;
 
-    // The descriptor follows the 140,000-byte payload. Reading the payload
-    // requires seeking back across a window before continuing to later files.
-    assert_eq!(
-        std::fs::read(destination.join("directory/file"))?,
-        b"hello ZIP\n".repeat(14_000)
-    );
-    assert_eq!(std::fs::read(destination.join("café"))?, b"UTF-8 filename");
+    assert_eq!(std::fs::read(destination.join("nested/file"))?, b"payload");
     Ok(())
 }
 

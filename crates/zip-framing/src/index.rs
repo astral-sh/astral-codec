@@ -250,6 +250,8 @@ pub struct Index {
     entries: Arc<Vec<IndexedEntry>>,
     /// Bytes before the central directory excluding compressed payloads.
     local_metadata_bound: u64,
+    /// End of the local records when they follow central-directory order.
+    sequential_local_end: Option<u64>,
     /// Cached resolutions in directory order, allocated on first access.
     resolved: Vec<Option<ResolvedMember>>,
     /// Policy used to validate local records on member access.
@@ -265,6 +267,12 @@ impl Index {
     /// Borrows indexed members, without fetching local records or payloads.
     pub fn entries(&self) -> &[IndexedEntry] {
         &self.entries
+    }
+
+    /// Returns the end offset of the local records when the central directory
+    /// lists them in physical order.
+    pub fn sequential_local_end(&self) -> Option<u64> {
+        self.sequential_local_end
     }
 
     /// Shares the central directory with a fresh index over the same immutable source.
@@ -326,7 +334,8 @@ impl Index {
             .read_entries(&mut buffered, &mut budget, &policy)
             .await?;
 
-        if entries.is_sorted_by_key(|entry| entry.directory().position()) {
+        let sequential = entries.is_sorted_by_key(|entry| entry.directory().position());
+        if sequential {
             if entries
                 .first()
                 .map_or(end.offset, |entry| entry.directory().position())
@@ -383,6 +392,7 @@ impl Index {
             policy,
             // The disjoint record spans cover 0..end.offset and each fits its payload.
             local_metadata_bound: end.offset - compressed_size,
+            sequential_local_end: sequential.then_some(end.offset),
             entries: Arc::new(entries),
             budget,
             buffer: Vec::new(),

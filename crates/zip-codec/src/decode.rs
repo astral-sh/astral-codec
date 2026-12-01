@@ -7,7 +7,7 @@ use std::{
 
 use archive_trait::{
     Archive, ExtractError, Member, MemberMetadata, MemberPayload, SpecialKind,
-    extract::ExtractPolicy,
+    extract::{ExtractPolicy, extract},
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt};
@@ -363,20 +363,22 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Archive for ZipArchive<R> {
         destination: P,
         policy: ExtractPolicy,
     ) -> Result<(), ExtractError<Self::Error>> {
-        let entries = self.state.index.entries();
-        // Only read ahead when starting at the beginning in physical order.
-        // Otherwise extraction must resume the existing payload or seek among
-        // records in central-directory order.
+        let destination = destination.as_ref();
+        // Read ahead only when starting at the beginning in physical order.
+        // An active decoder has its own payload state to finish first.
         if !self.poisoned
             && self.state.active.is_none()
-            && let Some(last) = entries.last()
-            && entries.is_sorted_by_key(|entry| entry.directory().position())
+            && let Some(end) = self.state.index.sequential_local_end()
         {
-            let reader = ReadAhead::new(self.state.reader, last.record_range().end);
-            let archive = ZipArchive::from_index(reader, self.state.index);
-            archive.members().extract_in(destination, policy).await
+            let reader = ReadAhead::new(self.state.reader, end);
+            extract(
+                ZipArchive::from_index(reader, self.state.index).members(),
+                destination,
+                policy,
+            )
+            .await
         } else {
-            self.members().extract_in(destination, policy).await
+            extract(self.members(), destination, policy).await
         }
     }
 }
