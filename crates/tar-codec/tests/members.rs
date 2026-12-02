@@ -278,9 +278,9 @@ fn pax_sized_file(declared_size: u64) -> Vec<u8> {
 
 #[tokio::test]
 async fn pax_size_mismatches_are_policy_controlled() -> TestResult {
-    let pax_policy = PaxDecodePolicy::default().allow_size_mismatch(false);
+    let pax_policy = PaxDecodePolicy::default().cap_size_to_ustar(true);
     let strict = DecodePolicy::default().pax_policy(pax_policy);
-    for declared_size in [0, 3] {
+    for declared_size in [0, 3, 9] {
         let bytes = pax_sized_file(declared_size);
         let mut members = TarArchive::new(bytes.as_slice()).members();
         let Some(Member::File { size, payload, .. }) = members.next().await? else {
