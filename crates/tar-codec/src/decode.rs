@@ -110,6 +110,7 @@ pub struct PaxDecodePolicy {
     allow_global_pax_member_metadata: bool,
     allow_hardlink_linkdata: bool,
     allow_base256_uid_and_gid: bool,
+    cap_size_to_ustar: bool,
 }
 
 /// Controls which vendor-namespaced pax records may be ignored during decoding.
@@ -159,6 +160,7 @@ impl Default for PaxDecodePolicy {
             allow_global_pax_member_metadata: false,
             allow_hardlink_linkdata: false,
             allow_base256_uid_and_gid: false,
+            cap_size_to_ustar: false,
         }
     }
 }
@@ -269,6 +271,18 @@ impl DecodePolicy {
                 ));
             }
             MemberExtensions::Gnu { .. } => {}
+        }
+
+        let declared_size = frame.header.declared_size;
+        let effective_size = frame.header.effective_size;
+        if self.pax_policy.cap_size_to_ustar && declared_size != effective_size {
+            return Err(DecodeError::policy_violation(
+                frame.header.position,
+                DecodePolicyViolation::PaxSizeMismatch {
+                    declared_size,
+                    effective_size,
+                },
+            ));
         }
         Ok(())
     }
@@ -399,6 +413,20 @@ impl PaxDecodePolicy {
         self
     }
 
+    /// Configures whether the effective pax `size` must match the ustar header's `size` field.
+    ///
+    /// When enabled, a larger or smaller pax size results in
+    /// [`DecodePolicyViolation::PaxSizeMismatch`], even if the header size is
+    /// zero. Readers that use the header size, such as the `tar` crate before
+    /// 0.4.45, can otherwise disagree on where the next member begins.
+    ///
+    /// This check is **disabled by default**. Pax permits the record to override
+    /// the header field, and writers rely on this for members of 8 GiB or more.
+    pub fn cap_size_to_ustar(mut self, cap: bool) -> Self {
+        self.cap_size_to_ustar = cap;
+        self
+    }
+
     fn check_extension(&self, extension: &PaxExtension) -> Result<(), DecodeError> {
         let position = extension.position;
         if extension.kind == PaxKind::Global && !self.allow_global_pax_extensions {
@@ -520,6 +548,14 @@ pub enum DecodePolicyViolation {
     GlobalPaxMemberMetadata {
         /// The restricted global record keyword.
         keyword: &'static str,
+    },
+    /// A POSIX pax `size` record differs from the member header's `size` field.
+    #[error("pax size {effective_size} does not match header size {declared_size}")]
+    PaxSizeMismatch {
+        /// The size encoded in the member header field.
+        declared_size: u64,
+        /// The size supplied by the pax `size` record.
+        effective_size: u64,
     },
 }
 
