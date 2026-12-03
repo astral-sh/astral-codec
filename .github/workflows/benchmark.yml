@@ -156,7 +156,7 @@ jobs:
             filter: '/tar-codec(\]|$)'
           - package: zip-codec
             target: wheel_corpus
-            filter: extract_file_backed
+            filter: _file_backed
     permissions:
       contents: read
       id-token: write # Authenticate uploads to CodSpeed with OIDC.
