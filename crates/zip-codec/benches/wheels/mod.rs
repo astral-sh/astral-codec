@@ -35,24 +35,36 @@ impl fmt::Display for Case {
 #[derive(Deserialize)]
 struct Wheel<'a> {
     name: &'a str,
+    #[serde(default)]
+    encode: bool,
 }
 
-pub(super) fn cases() -> impl Iterator<Item = Case> {
+fn wheels() -> impl Iterator<Item = Wheel<'static>> {
     serde_json::from_str::<Vec<Wheel<'static>>>(include_str!("corpus.json"))
         .expect("valid wheel corpus")
         .into_iter()
-        .flat_map(|wheel| {
-            [
-                Implementation::ZipCodec,
-                Implementation::Zip,
-                Implementation::AsyncZip,
-            ]
-            .into_iter()
-            .map(move |implementation| Case {
-                name: wheel.name,
-                implementation,
-            })
+}
+
+pub(super) fn encoding_cases() -> impl Iterator<Item = Case> {
+    wheels().filter(|wheel| wheel.encode).map(|wheel| Case {
+        name: wheel.name,
+        implementation: Implementation::ZipCodec,
+    })
+}
+
+pub(super) fn cases() -> impl Iterator<Item = Case> {
+    wheels().filter(|wheel| !wheel.encode).flat_map(|wheel| {
+        [
+            Implementation::ZipCodec,
+            Implementation::Zip,
+            Implementation::AsyncZip,
+        ]
+        .into_iter()
+        .map(move |implementation| Case {
+            name: wheel.name,
+            implementation,
         })
+    })
 }
 
 pub(super) fn runtime() -> Runtime {
