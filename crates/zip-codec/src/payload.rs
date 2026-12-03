@@ -10,6 +10,10 @@ use crate::decode::DecodeError;
 
 pub(crate) const CHUNK_SIZE: usize = 64 * 1024;
 
+// The encoder reserves the local header in the first chunk. PendingMember
+// limits the larger central header to u16::MAX bytes.
+const _: () = assert!(CHUNK_SIZE >= u16::MAX as usize);
+
 pub(crate) struct Payload {
     integrity: Integrity,
     encoded_remaining: u64,
