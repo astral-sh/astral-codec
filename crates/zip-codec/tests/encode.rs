@@ -128,6 +128,7 @@ async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResul
         ];
         let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
             .with_compression(default_method)
+            .with_deflate_level(0)?
             .builder();
 
         for (path, options, contents, _) in cases {
@@ -138,11 +139,15 @@ async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResul
         assert_eq!(archive.entries().len(), cases.len());
 
         for (index, (path, _, contents, method)) in cases.into_iter().enumerate() {
-            assert_eq!(
-                archive.entries()[index].directory().method(),
-                method,
-                "{path}"
-            );
+            let directory = archive.entries()[index].directory();
+            assert_eq!(directory.method(), method, "{path}");
+            if method == CompressionMethod::Deflate {
+                // Level 0 adds block headers even for this repetitive input.
+                assert!(
+                    directory.compressed_size() > contents.len() as u64,
+                    "{path}"
+                );
+            }
 
             let Some(Member::File {
                 metadata,
@@ -160,6 +165,13 @@ async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResul
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn validates_deflate_level() -> TestResult {
+    let encoder = ZipEncoder::new(Cursor::new(Vec::<u8>::new())).with_deflate_level(9)?;
+    assert!(encoder.with_deflate_level(10).is_err());
     Ok(())
 }
 
