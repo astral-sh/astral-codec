@@ -46,6 +46,42 @@ impl EntryMetadata {
     }
 }
 
+/// A regular file buffered during recursive directory traversal.
+#[cfg(feature = "fs")]
+#[derive(Debug)]
+pub struct BufferedFile<'a> {
+    /// The validated archive member path.
+    pub path: String,
+    /// The complete file contents.
+    pub data: &'a [u8],
+    /// Metadata for the format's default file options.
+    pub metadata: EntryMetadata,
+}
+
+#[cfg(feature = "fs")]
+impl BufferedFile<'_> {
+    /// Writes files individually through [`ArchiveBuilder::write_file_member`].
+    pub async fn write_all<B: ArchiveBuilder>(
+        files: &[Self],
+        builder: &mut B,
+    ) -> Result<(), BuildFailure<B::Error>> {
+        for (index, file) in files.iter().enumerate() {
+            builder
+                .write_file_member(
+                    &file.path,
+                    &mut FilePayload::from(file.data),
+                    file.metadata.into(),
+                )
+                .await
+                .map_err(|mut failure| {
+                    failure.poisons_builder |= index > 0;
+                    failure
+                })?;
+        }
+        Ok(())
+    }
+}
+
 /// Controls format-neutral archive construction behavior.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuilderPolicy {
@@ -375,6 +411,17 @@ pub trait ArchiveBuilder: Sized {
         payload: &mut FilePayload<'_>,
         options: Self::FileOptions,
     ) -> Result<(), BuildFailure<Self::Error>>;
+
+    /// Writes consecutive buffered files from [`Builder::add_directory_all`].
+    ///
+    /// Write the files in order and complete all writes before returning.
+    #[cfg(feature = "fs")]
+    async fn write_buffered_files(
+        &mut self,
+        files: &[BufferedFile<'_>],
+    ) -> Result<(), BuildFailure<Self::Error>> {
+        BufferedFile::write_all(files, self).await
+    }
 
     /// Writes one directory member.
     async fn write_directory_member(&mut self, path: &str)

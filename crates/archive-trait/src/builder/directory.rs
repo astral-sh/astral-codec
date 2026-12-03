@@ -14,8 +14,8 @@ use std::{
 use tokio::io::AsyncSeekExt;
 
 use super::{
-    ArchiveBuilder, ArchivedEntry, BuildEntries, BuildError, BuildFailure, Builder, EntryMetadata,
-    FILE_PAYLOAD_CHUNK_BYTES, FilePayload, arithmetic_overflow,
+    ArchiveBuilder, ArchivedEntry, BufferedFile, BuildEntries, BuildError, BuildFailure, Builder,
+    EntryMetadata, FILE_PAYLOAD_CHUNK_BYTES, FilePayload, arithmetic_overflow,
     traversal::{TraversalEntry, TraversalKind, TraversalStream, stream_directory_entries},
 };
 
@@ -129,36 +129,46 @@ async fn write_prepared_directory_entries<B: ArchiveBuilder>(
     buffer: &mut Vec<u8>,
     traversal: &mut DirectoryBuild<'_>,
 ) -> Result<(), BuildFailure<B::Error>> {
+    let mut files = Vec::new();
     for entry in entries {
-        let reservation = traversal
-            .entries
-            .preflight_entry(
-                &entry.archive_path,
-                if matches!(&entry.kind, PreparedTraversalKind::Directory) {
-                    ArchivedEntry::Directory { explicit: true }
-                } else {
-                    ArchivedEntry::NonDirectory
-                },
-            )
-            .map_err(BuildFailure::recoverable)?;
+        let reservation = traversal.entries.preflight_entry(
+            &entry.archive_path,
+            if matches!(&entry.kind, PreparedTraversalKind::Directory) {
+                ArchivedEntry::Directory { explicit: true }
+            } else {
+                ArchivedEntry::NonDirectory
+            },
+        );
+        if !files.is_empty()
+            && (reservation.is_err()
+                || !matches!(entry.kind, PreparedTraversalKind::BufferedFile { .. }))
+        {
+            // Complete earlier writes before reporting a path collision.
+            builder.write_buffered_files(&files).await?;
+            files.clear();
+        }
+        let reservation = reservation.map_err(BuildFailure::recoverable)?;
         match entry.kind {
             PreparedTraversalKind::Directory => {
                 builder.write_directory_member(&entry.archive_path).await?;
             }
             PreparedTraversalKind::BufferedFile { range, executable } => {
+                // Commit now to detect collisions within the group. The root
+                // directory was already written, so any failure poisons the builder.
+                traversal
+                    .entries
+                    .commit_entry(&entry.archive_path, reservation);
                 let data = buffer.get(range).ok_or_else(|| {
                     BuildFailure::recoverable(arithmetic_overflow(
                         "prepared source file buffer range",
                     ))
                 })?;
-                let mut payload = FilePayload::from(data);
-                builder
-                    .write_file_member(
-                        &entry.archive_path,
-                        &mut payload,
-                        EntryMetadata::default().executable(executable).into(),
-                    )
-                    .await?;
+                files.push(BufferedFile {
+                    path: entry.archive_path,
+                    data,
+                    metadata: EntryMetadata::default().executable(executable),
+                });
+                continue;
             }
             PreparedTraversalKind::StreamingFile {
                 file,
@@ -166,6 +176,8 @@ async fn write_prepared_directory_entries<B: ArchiveBuilder>(
                 size,
                 executable,
             } => {
+                // Release the borrows of the buffer before reusing it for streaming.
+                files = Vec::new();
                 let mut file = tokio::fs::File::from_std(file);
                 file.set_max_buf_size(FILE_PAYLOAD_CHUNK_BYTES);
                 let mut payload =
@@ -190,6 +202,9 @@ async fn write_prepared_directory_entries<B: ArchiveBuilder>(
             .entries
             .commit_entry(&entry.archive_path, reservation);
         traversal.emitted = true;
+    }
+    if !files.is_empty() {
+        builder.write_buffered_files(&files).await?;
     }
     Ok(())
 }

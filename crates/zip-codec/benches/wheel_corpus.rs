@@ -348,6 +348,20 @@ fn encode_file_backed_buffered(bencher: Bencher, case: &Case) {
     });
 }
 
+#[divan::bench(consts = [4, 8], args = encoding_cases(), sample_size = 1, sample_count = 30)]
+fn encode_file_backed_parallel<const JOBS: usize>(bencher: Bencher, case: &Case) {
+    bench_encoding(bencher, case, |file| {
+        ZipEncoder::new(file).with_parallelism(JOBS)
+    });
+}
+
+#[divan::bench(consts = [4, 8], args = encoding_cases(), sample_size = 1, sample_count = 30)]
+fn encode_file_backed_parallel_buffered<const JOBS: usize>(bencher: Bencher, case: &Case) {
+    bench_encoding(bencher, case, |file| {
+        ZipEncoder::new(BufWriter::with_capacity(64 * 1024, file)).with_parallelism(JOBS)
+    });
+}
+
 fn bench_encoding<W: AsyncWrite + AsyncSeek + Unpin>(
     bencher: Bencher,
     case: &Case,
