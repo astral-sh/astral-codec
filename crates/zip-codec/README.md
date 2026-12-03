@@ -26,8 +26,8 @@ encoder
 encoder.finish().await?;
 ```
 
-Start with an empty writer at byte zero. The encoder seeks back to overwrite
-each local header, so files opened in append mode are unsupported.
+Start with an empty writer at byte zero. The encoder may seek back to overwrite
+a local header, so files opened in append mode are unsupported.
 
 The builder also supports `add_directory` and `add_directory_all` through
 [archive-trait](../archive-trait).

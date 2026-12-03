@@ -36,10 +36,10 @@ validates an unfinished payload before advancing to another member; errors or
 cancellation poison the reader. `ZipArchive::validate_all` checks every member's
 metadata and projection, but does not verify unread payloads.
 
-When writing, `zip-codec` streams payloads and retains bounded central-directory
-metadata; `zip-framing` serializes UTF-8 ZIP64 headers and end records. The
-encoder requires seekable output to fill in each local header after streaming
-its payload. See [SECURITY.md](SECURITY.md#zip-codec) for the ZIP security model.
+`zip-codec` retains bounded central-directory metadata and requires seekable
+output to fill in local headers for streamed members. `zip-framing` serializes
+UTF-8 ZIP64 headers and end records. See [SECURITY.md](SECURITY.md#zip-codec)
+for the ZIP security model.
 
 ## Development checks
 
