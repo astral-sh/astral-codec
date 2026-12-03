@@ -280,7 +280,7 @@ async fn overwritten_invalid_vendor_values_still_fail_policy() -> TestResult {
                 violation: DecodePolicyViolation::NonUtf8PaxVendorValue { vendor, name },
             }) if vendor == "Acme" && name == "attribute"
         ));
-        assert!(members.next().await?.is_none());
+        assert!(matches!(members.next().await, Err(DecodeError::Poisoned)));
     }
     Ok(())
 }

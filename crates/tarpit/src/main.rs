@@ -10,7 +10,7 @@ use tar_codec::{Archive as _, DecodeError, ExtractError, TarArchive, extract::Ex
 use tar_framing::{
     ArchiveFormat, FrameError, GnuKind, HdrCharset, PaxKind, PaxRecord, PaxString, PaxValue,
     UstarKind,
-    logical::{GnuMetadata, MemberExtensions, MemberFrame, TarReader},
+    logical::{GnuExtension, MemberExtensions, MemberFrame, TarReader},
     stream::{DataOwner, Frame, TarStream},
 };
 use thiserror::Error;
@@ -221,9 +221,7 @@ async fn dump_logical<R: AsyncRead + Unpin, W: Write>(
         } else {
             None
         };
-        render_member(output, index, &member, path.as_ref(), link_path.as_deref())?;
-        drop(path);
-        drop(link_path);
+        render_member(output, index, &member, path, link_path)?;
 
         loop {
             match member.payload.next_block().await {
@@ -401,7 +399,7 @@ fn render_optional_bytes(output: &mut impl Write, value: &[u8]) -> io::Result<()
 fn render_gnu_metadata(
     output: &mut impl Write,
     kind: GnuKind,
-    metadata: &GnuMetadata,
+    metadata: &GnuExtension,
 ) -> io::Result<()> {
     write!(
         output,

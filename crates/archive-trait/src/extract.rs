@@ -6,7 +6,9 @@
 mod path;
 mod root;
 
-use std::path::Path;
+use std::{future::poll_fn, path::Path, pin::pin, sync::Arc, task::Poll};
+
+use tokio::sync::Notify;
 
 use self::{path::decode_member, root::ExtractionRoot};
 use super::*;
@@ -24,13 +26,16 @@ pub struct ExtractPolicy {
 /// Controls how symbolic- and hard-link members are extracted.
 ///
 /// By default, symbolic links are preserved as native links, including links
-/// to missing targets. Hard links and ambient symbolic-link targets require
-/// explicit opt-in.
+/// to pre-existing entries and missing targets. Resolving a preserved link
+/// must stay within the extraction root. Hard links require explicit opt-in.
+///
+/// Extraction limits preserved symbolic links to 8 MiB per archive across
+/// their records, paths, original targets, and normalized targets. Each link
+/// counts toward the limit even if a later member overwrites it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkPolicy {
     pub(crate) symlink_policy: SymlinkPolicy,
     pub(crate) allow_hard_links: bool,
-    pub(crate) allow_ambient_targets: bool,
     pub(crate) allow_missing_targets: bool,
 }
 
@@ -61,7 +66,6 @@ impl Default for LinkPolicy {
         Self {
             symlink_policy: SymlinkPolicy::default(),
             allow_hard_links: false,
-            allow_ambient_targets: false,
             allow_missing_targets: true,
         }
     }
@@ -133,16 +137,6 @@ impl LinkPolicy {
         self
     }
 
-    /// Configures whether pre-existing symbolic-link targets may be used.
-    ///
-    /// Existing symbolic links are followed only when capability-relative
-    /// resolution remains beneath the extraction root. Ambient targets are
-    /// **forbidden by default**. This does not affect hard-link validation.
-    pub fn allow_ambient_targets(mut self, allow: bool) -> Self {
-        self.allow_ambient_targets = allow;
-        self
-    }
-
     /// Configures whether symbolic links to missing targets may be extracted.
     ///
     /// Missing symbolic-link targets are **allowed by default**. This does not
@@ -154,17 +148,25 @@ impl LinkPolicy {
 }
 
 /// Extracts a member stream into `destination` under the shared extraction policy.
-pub(crate) async fn extract<A: Archive>(
+/// Archive implementations that prepare their input can call this from
+/// [`Archive::extract_in`].
+pub async fn extract<A: Archive>(
     mut members: Members<A>,
     destination: &Path,
     policy: ExtractPolicy,
 ) -> Result<(), ExtractError<A::Error>> {
-    let mut root = ExtractionRoot::<A::Error>::open(destination, policy.allow_overwrites).await?;
+    let write_failed = Arc::new(Notify::new());
+    let mut root = ExtractionRoot::<A::Error>::open(
+        destination,
+        policy.allow_overwrites,
+        Arc::clone(&write_failed),
+    )
+    .await?;
     // Scratch space reused for each payload read and streamed directly for large files.
     let mut chunk_buffer = Vec::new();
     // Complete small-file contents, buffered so payload validation precedes file creation.
     let mut buffered_payload = Vec::new();
-    let result: Result<(), ExtractError<A::Error>> = async {
+    let read_members = async {
         while let Some(member) = members.next().await.map_err(ExtractError::Archive)? {
             check_member_policy(&member, policy)?;
             let decoded = decode_member(&member, policy)?;
@@ -188,11 +190,11 @@ pub(crate) async fn extract<A: Archive>(
                 Member::Directory { .. } => root.extract_directory(&decoded.path).await?,
                 Member::SymbolicLink { .. } => {
                     if policy.link_policy.symlink_policy == SymlinkPolicy::Preserve {
-                        root.reserve_symlink(&decoded).await?;
+                        root.reserve_symlink(decoded).await?;
                     }
                 }
                 Member::HardLink { size, payload, .. } => {
-                    root.extract_hard_link(&decoded, size, payload, &mut chunk_buffer)
+                    root.extract_hard_link(decoded, size, payload, &mut chunk_buffer)
                         .await?;
                 }
                 Member::Special { kind, .. } => {
@@ -205,8 +207,20 @@ pub(crate) async fn extract<A: Archive>(
             }
         }
         Ok(())
-    }
-    .await;
+    };
+    let result = {
+        let mut read_members = pin!(read_members);
+        let mut write_failed = pin!(write_failed.notified());
+        poll_fn(|context| {
+            // Stop reading even if the source is stalled. Flushing below
+            // retrieves the writer's error and discards the later batch.
+            if write_failed.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            read_members.as_mut().poll(context)
+        })
+        .await
+    };
     // Commit earlier validated files before reporting a later member error.
     root.flush_buffered_files().await?;
     result?;

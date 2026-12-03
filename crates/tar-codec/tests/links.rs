@@ -1,11 +1,12 @@
 pub mod support;
 
+use std::path::Path;
 #[cfg(unix)]
-use std::{io, os::unix::net::UnixListener, path::Path};
+use std::{io, os::unix::net::UnixListener};
 
 use support::{ArchiveBuilder, single_pax_member};
 #[cfg(unix)]
-use support::{pax_record, symlink_file};
+use support::{pax_record, symlink_dir, symlink_file};
 #[cfg(not(unix))]
 use tar_codec::ExtractPolicyViolation;
 use tar_codec::{
@@ -251,117 +252,78 @@ async fn targets_blocked_by_archive_files_are_dangling() {
 #[cfg(unix)]
 #[tokio::test]
 async fn missing_targets_can_be_forbidden() {
-    let temp = tempdir().unwrap();
-    let bytes = single_pax_member("link", b'2', b"", "missing", 0o644);
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(
-                temp.path(),
-                ExtractPolicy::default()
-                    .link_policy(LinkPolicy::default().allow_missing_targets(false)),
-            )
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "target was not created by this extraction",
-            ..
-        })
-    ));
-}
+    let temp = tempdir().expect("temporary directory should be created");
+    let destination = temp.path();
+    std::fs::write(destination.join("file"), b"ambient").expect("file should be created");
+    std::fs::create_dir(destination.join("directory")).expect("directory should be created");
+    let existing_links = [
+        ("dangling-link", "missing"),
+        ("directory-link", "directory"),
+        ("file-link", "file"),
+    ];
+    for (path, target) in existing_links {
+        symlink_file(target, destination.join(path)).expect("ambient link should be created");
+    }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn native_target_controls_are_independent() {
-    let temp = tempdir().unwrap();
-
-    let destination = temp.path().join("missing-only");
-    std::fs::create_dir(&destination).unwrap();
-    std::fs::write(destination.join("ambient"), b"ambient").unwrap();
-    let bytes = single_pax_member("link", b'2', b"", "ambient", 0o644);
-    let policy = ExtractPolicy::default();
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, policy)
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "ambient target is not allowed",
-            ..
-        })
-    ));
-
-    let destination = temp.path().join("ambient-allowed");
-    std::fs::create_dir(&destination).unwrap();
-    std::fs::write(destination.join("ambient"), b"ambient").unwrap();
-    let bytes = single_pax_member("link", b'2', b"", "ambient", 0o644);
-    let policy = ExtractPolicy::default().link_policy(
-        LinkPolicy::default()
-            .allow_ambient_targets(true)
-            .allow_missing_targets(false),
-    );
+    let default_policy = ExtractPolicy::default();
+    let require_target =
+        default_policy.link_policy(LinkPolicy::default().allow_missing_targets(false));
+    let bytes = single_pax_member("link", b'2', b"", "file", 0o644);
     TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, policy)
+        .extract_in(destination, require_target)
         .await
-        .unwrap();
+        .expect("the existing file should satisfy the target requirement");
     assert_eq!(
-        std::fs::read_link(destination.join("link")).unwrap(),
-        Path::new("ambient")
+        std::fs::read_link(destination.join("link")).expect("link should be readable"),
+        Path::new("file")
     );
 
-    for (link, target) in [("dangling", "missing"), ("blocked", "ambient/child")] {
-        let bytes = single_pax_member(link, b'2', b"", target, 0o644);
-        assert!(matches!(
-            TarArchive::new(bytes.as_slice())
-                .extract_in(&destination, policy)
-                .await,
-            Err(ExtractError::InvalidLink {
-                reason: "target does not exist",
-                ..
-            })
-        ));
+    for (index, target) in [
+        "missing",
+        "file/child",
+        "dangling-link",
+        "directory-link/missing",
+        "file-link/child",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let link = format!("dangling-{index}");
+        let bytes = single_pax_member(&link, b'2', b"", target, 0o644);
+        let path = destination.join(link);
+        assert!(
+            matches!(
+                TarArchive::new(bytes.as_slice())
+                    .extract_in(destination, require_target)
+                    .await,
+                Err(ExtractError::InvalidLink {
+                    reason: "target does not exist",
+                    ..
+                })
+            ),
+            "{target}"
+        );
+        assert!(
+            matches!(
+                std::fs::symlink_metadata(&path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            ),
+            "{target}"
+        );
         TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
+            .extract_in(destination, default_policy)
             .await
             .expect("default policy should preserve the dangling link");
         assert_eq!(
-            std::fs::read_link(destination.join(link)).expect("link should be readable"),
+            std::fs::read_link(path).expect("link should be readable"),
             Path::new(target)
         );
     }
-}
 
-/// A missing-target opt-in must not classify paths through existing filesystem
-/// symlinks as ordinary absent targets and bypass the ambient-target policy.
-#[cfg(unix)]
-#[tokio::test]
-async fn missing_target_opt_in_does_not_allow_dangling_targets_through_ambient_symlinks() {
-    let temp = tempdir().unwrap();
-    for (case, ambient_target, archive_target) in [
-        ("leaf", "missing", "ambient-link"),
-        ("intermediate", "ambient", "ambient-link/missing"),
-        ("blocked", "file", "ambient-link/child"),
-    ] {
-        let destination = temp.path().join(case);
-        std::fs::create_dir_all(destination.join("ambient")).expect("directory should be created");
-        std::fs::write(destination.join("file"), b"contents").expect("file should be created");
-        symlink_file(ambient_target, destination.join("ambient-link")).unwrap();
-        let bytes = single_pax_member("link", b'2', b"", archive_target, 0o644);
-        let policy = ExtractPolicy::default();
-
-        assert!(matches!(
-            TarArchive::new(bytes.as_slice())
-                .extract_in(&destination, policy)
-                .await,
-            Err(ExtractError::InvalidLink {
-                reason: "ambient target is not allowed",
-                ..
-            })
-        ));
-        assert!(matches!(
-            std::fs::symlink_metadata(destination.join("link")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-        ));
+    for (path, target) in existing_links {
         assert_eq!(
-            std::fs::read_link(destination.join("ambient-link")).unwrap(),
-            Path::new(ambient_target)
+            std::fs::read_link(destination.join(path)).expect("ambient link should be readable"),
+            Path::new(target)
         );
     }
 }
@@ -433,43 +395,23 @@ async fn symlink_graph_resolution_budget_is_shared_across_links() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ambient_file_and_directory_targets_require_explicit_opt_in() {
-    let temp = tempdir().unwrap();
-    for (kind, directory) in [("file", false), ("directory", true)] {
-        for allow_ambient in [false, true] {
-            let destination = temp.path().join(format!(
-                "{kind}-{}",
-                if allow_ambient { "allow" } else { "deny" }
-            ));
-            std::fs::create_dir(&destination).unwrap();
-            let target = destination.join("ambient");
-            if directory {
-                std::fs::create_dir(&target).unwrap();
-            } else {
-                std::fs::write(&target, b"ambient").unwrap();
-            }
-            let bytes = single_pax_member("link", b'2', b"", "ambient", 0o644);
-            let policy = if allow_ambient {
-                ExtractPolicy::default()
-                    .link_policy(LinkPolicy::default().allow_ambient_targets(true))
-            } else {
-                ExtractPolicy::default()
-            };
-            let result = TarArchive::new(bytes.as_slice())
-                .extract_in(&destination, policy)
-                .await;
-            if allow_ambient {
-                result.unwrap();
-                assert_eq!(
-                    std::fs::read_link(destination.join("link")).unwrap(),
-                    Path::new("ambient")
-                );
-            } else {
-                assert!(matches!(result, Err(ExtractError::InvalidLink { .. })));
-                assert!(!destination.join("link").exists());
-            }
-        }
-    }
+async fn preserves_links_to_pre_existing_files_and_directories_by_default() {
+    let temp = tempdir().expect("temporary directory should be created");
+    std::fs::write(temp.path().join("file"), b"ambient").expect("file should be created");
+    std::fs::create_dir(temp.path().join("dir")).expect("directory should be created");
+    let mut archive = ArchiveBuilder::new();
+    archive
+        .ustar("file-link", b'2', b"", "file", 0o644)
+        .ustar("dir-link", b'2', b"", "dir", 0o644);
+    TarArchive::new(archive.finish().as_slice())
+        .extract_in(temp.path(), ExtractPolicy::default())
+        .await
+        .expect("links to existing entries should be preserved");
+    assert_eq!(
+        std::fs::read(temp.path().join("file-link")).expect("file should be readable"),
+        b"ambient"
+    );
+    assert!(temp.path().join("dir-link").is_dir());
 }
 
 #[cfg(unix)]
@@ -481,10 +423,7 @@ async fn native_links_allow_ambient_non_regular_targets() {
     let _socket = UnixListener::bind(destination.join("socket")).unwrap();
     let bytes = single_pax_member("link", b'2', b"", "socket", 0o644);
     TarArchive::new(bytes.as_slice())
-        .extract_in(
-            &destination,
-            ExtractPolicy::default().link_policy(LinkPolicy::default().allow_ambient_targets(true)),
-        )
+        .extract_in(&destination, ExtractPolicy::default())
         .await
         .unwrap();
     assert_eq!(
@@ -496,11 +435,8 @@ async fn native_links_allow_ambient_non_regular_targets() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ambient_link_components_must_resolve_beneath_the_root() {
-    use support::symlink_dir;
-
     let temp = tempdir().unwrap();
-    let policy =
-        ExtractPolicy::default().link_policy(LinkPolicy::default().allow_ambient_targets(true));
+    let policy = ExtractPolicy::default();
 
     let destination = temp.path().join("contained-leaf");
     std::fs::create_dir(&destination).unwrap();
@@ -564,43 +500,44 @@ async fn ambient_link_components_must_resolve_beneath_the_root() {
             .is_err()
     );
     assert!(!destination.join("alias").exists());
+
+    // The cycle only exists once the archive's link has been created.
+    let destination = temp.path().join("cycle");
+    std::fs::create_dir(&destination).expect("destination should be created");
+    symlink_file("alias", destination.join("ambient-link"))
+        .expect("ambient link should be created");
+    let bytes = single_pax_member("alias", b'2', b"", "ambient-link", 0o644);
+    assert!(matches!(
+        TarArchive::new(bytes.as_slice())
+            .extract_in(&destination, policy)
+            .await,
+        Err(ExtractError::Filesystem { operation: "resolve extracted symbolic link", path, .. })
+            if path == Path::new("alias")
+    ));
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn default_target_policy_uses_filesystem_provenance() {
-    let temp = tempdir().unwrap();
-    let destination = temp.path().join("declared-ambient-directory");
-    std::fs::create_dir_all(destination.join("ambient")).unwrap();
+async fn preserves_links_to_reused_directories_and_their_extracted_children() {
+    let temp = tempdir().expect("temporary directory should be created");
+    let destination = temp.path();
+    for directory in ["declared", "implicit"] {
+        std::fs::create_dir(destination.join(directory)).expect("directory should be created");
+    }
     let mut archive = ArchiveBuilder::new();
+    archive.ustar("declared", b'5', b"", "", 0o755);
+    archive.ustar("directory-link", b'2', b"", "declared", 0o644);
     archive
-        .ustar("ambient", b'5', b"", "", 0o755)
-        .ustar("alias", b'2', b"", "ambient", 0o644);
-    let bytes = archive.finish();
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "ambient target is not allowed",
-            ..
-        })
-    ));
-
-    let destination = temp.path().join("created-file-under-ambient-directory");
-    std::fs::create_dir_all(destination.join("ambient")).unwrap();
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .ustar("ambient/file", b'0', b"archive", "", 0o644)
-        .ustar("alias", b'2', b"", "ambient/file", 0o644);
-    let bytes = archive.finish();
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, ExtractPolicy::default())
+        .ustar("implicit/file", b'0', b"archive", "", 0o644)
+        .ustar("file-link", b'2', b"", "implicit/file", 0o644);
+    TarArchive::new(archive.finish().as_slice())
+        .extract_in(destination, ExtractPolicy::default())
         .await
-        .unwrap();
+        .expect("links to the reused directory and extracted file should be preserved");
+    assert!(destination.join("directory-link").is_dir());
     assert_eq!(
-        std::fs::read_link(destination.join("alias")).unwrap(),
-        Path::new("ambient/file")
+        std::fs::read_link(destination.join("file-link")).expect("link should be readable"),
+        Path::new("implicit/file")
     );
 }
 
@@ -939,6 +876,36 @@ async fn hard_links_require_prior_archive_targets() {
                 .mode()
                 & 0o111,
             0
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_directory_required_hard_link_targets() {
+    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
+    for target in ["a/", "a/.", "a//", "./a/", "a/./", "a/child/.."] {
+        let temp = tempdir().expect("temporary directory should be created");
+        let destination = temp.path().join("out");
+        let mut archive = ArchiveBuilder::new();
+        archive
+            .ustar("a", b'0', b"contents", "", 0o644)
+            .ustar("link", b'1', b"", target, 0o644);
+        let bytes = archive.finish();
+        let result = TarArchive::new(bytes.as_slice())
+            .extract_in(&destination, policy)
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(ExtractError::InvalidLink { path, target: rejected_target, .. })
+                    if path == Path::new("link") && rejected_target == target
+            ),
+            "unexpected extraction result for {target:?}: {result:?}"
+        );
+        assert!(!destination.join("link").exists());
+        assert_eq!(
+            std::fs::read(destination.join("a")).expect("previous target payload should remain"),
+            b"contents"
         );
     }
 }

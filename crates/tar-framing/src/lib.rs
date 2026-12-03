@@ -97,14 +97,27 @@
 //!
 //! tar-framing does not support tar families other than pax and GNU. That includes the "legacy" (V7) and star families.
 //!
+//! POSIX ustar permits the blocks after the two-block end-of-archive marker
+//! in the final physical record to contain undefined data. GNU tar and Python's
+//! `tarfile` normally pad the final record with zeros to a 20-block boundary.
+//! By default, tar-framing accepts whole zero blocks after the marker up to
+//! that boundary. EOF may follow the marker or any accepted padding block.
+//! [`StreamPolicy::trailing_data_policy`] configures this behavior.
+//!
 //! Only hard links and symbolic links may carry a link target in the ordinary
 //! `linkname` field, a pax `linkpath` record, or a GNU long-link extension.
 //! A pax deletion cannot hide a populated `linkname` on a non-link member.
 //!
-//! tar-framing accepts wholly NUL `mode`, `uid`, `gid`, and `mtime` fields by default for
-//! compatibility with real-world writers in both families. These fields are represented as
-//! missing rather than assigned a value. This can be disabled with
-//! [`StreamPolicy::allow_all_nul_numeric_fields`].
+//! In ordinary member headers of either family, tar-framing treats wholly NUL
+//! `mode`, `uid`, `gid`, and `mtime` fields as missing by default. This can be
+//! disabled with [`StreamPolicy::allow_all_nul_numeric_fields`].
+//! On local and global pax extended headers, these four fields may always be
+//! wholly NUL. Populated fields are validated and their values are discarded.
+//!
+//! By default, tar-framing requires the numeric fields of pax/ustar headers to be octal.
+//! Some writers, including the Rust `tar` crate, encode large `uid` and `gid` values
+//! with GNU base-256 notation even in ustar headers. These two fields can be accepted with
+//! [`StreamPolicy::allow_pax_base256_uid_and_gid`].
 //!
 //! By default, tar-framing follows a strict reading of pax and requires the `uname` and `gname`
 //! header fields to be NUL terminated (the `magic` field is also required to be NUL terminated, but
@@ -112,6 +125,10 @@
 //! these fields, rather than honoring the 31-byte + NUL terminator limit.
 //! CPython's `tarfile` in particular does this.
 //! This can be disabled with [`StreamPolicy::allow_header_uname_and_gname_without_terminator`].
+//!
+//! tar-framing also requires GNU long-name and long-link payloads to be NUL terminated by default.
+//! The Rust `tar` crate from 0.3.3 to 0.4.3 wrote long-name payloads without the terminator.
+//! These payloads can be accepted with [`StreamPolicy::allow_gnu_extensions_without_terminator`].
 //!
 //! Separately, higher-level crates (like tar-codec) may choose to apply additional
 //! restrictions when processing logical archive members. For example, a consumer
@@ -156,13 +173,39 @@ pub const DEFAULT_MAX_PAX_EXTENSION_SIZE: u64 = 256 * 1024;
 /// This is 1 MiB.
 pub const DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE: u64 = 4 * DEFAULT_MAX_PAX_EXTENSION_SIZE;
 
-/// The default maximum size in bytes of one GNU metadata extension.
+/// The default maximum size in bytes of one GNU extension.
 ///
 /// This is 128 KiB.
 pub const DEFAULT_MAX_GNU_EXTENSION_SIZE: u64 = 128 * 1024;
 
 /// A single tar block.
 pub type Block = [u8; BLOCK_SIZE];
+
+/// Controls what the reader accepts after the two-block end-of-archive marker.
+///
+/// The default is [`BlockingFactor(20)`](Self::BlockingFactor), a 10,240-byte record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrailingDataPolicy {
+    /// Require EOF immediately after the marker.
+    Strict,
+    /// Permit whole 512-byte zero blocks up to the end of the current record.
+    ///
+    /// The blocking factor is the number of blocks per record, measured from
+    /// the start of the archive. EOF may occur immediately after the marker or
+    /// after any allowed padding block. If the marker ends on a record boundary,
+    /// or the factor is 0 or 1, EOF must immediately follow the marker.
+    BlockingFactor(u8),
+    /// Stop at the marker and leave all following bytes unread.
+    Ignore,
+}
+
+impl Default for TrailingDataPolicy {
+    fn default() -> Self {
+        // NOTE: a blocking factor of 20 matches the default in GNU tar
+        // and Python's `tarfile`.
+        Self::BlockingFactor(20)
+    }
+}
 
 /// An automatically detected, mutually exclusive tar archive family.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,7 +234,7 @@ pub enum PaxKind {
     Global,
 }
 
-/// The supported GNU metadata extension kinds.
+/// The supported GNU extension kinds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GnuKind {
     /// A typeflag `L` extension giving a long name for the next member.

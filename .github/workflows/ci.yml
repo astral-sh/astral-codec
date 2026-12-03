@@ -15,13 +15,29 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup component add clippy rustfmt
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo doc --workspace --no-deps
+
+  wasm:
+    name: Check WebAssembly
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy && rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p archive-trait -p tar-codec --no-default-features --all-targets -- -D warnings
+      - run: cargo test -p archive-trait -p tar-codec --no-default-features
+      - run: cargo doc -p archive-trait -p tar-codec --no-deps --no-default-features
+      - run: cargo clippy -p archive-trait -p tar-codec --no-default-features --target wasm32-unknown-unknown -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -35,12 +51,18 @@ jobs:
           - windows-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - if: runner.os == 'macOS'
+        uses: astral-sh/github-actions/demudhra@8c3cdbd26db5b9ed8c75193802db22040888af8c # 2026.11.19.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace
       - name: Smoke-test framing benchmarks
-        run: cargo test -p tar-framing --bench framing --locked -- --test
+        run: |
+          cargo test -p tar-framing --bench framing --locked -- --test
+          cargo test -p zip-framing --bench framing --locked -- --test
       - name: Smoke-test codec benchmarks
-        run: cargo test -p tar-codec --bench comparison --locked -- --test
+        run: |
+          cargo test -p tar-codec --bench comparison --locked -- --test
+          cargo test -p zip-codec --bench codec --locked -- --test

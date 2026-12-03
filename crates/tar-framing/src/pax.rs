@@ -1,4 +1,4 @@
-//! PAX record parsing, active-global updates, and per-member metadata state.
+//! PAX record parsing, active-global updates, and per-member extension state.
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -152,7 +152,7 @@ pub(crate) struct GlobalPaxRecords {
 }
 
 impl GlobalPaxRecords {
-    fn apply(&mut self, updates: &PaxRecords) {
+    pub(super) fn apply(&mut self, updates: &PaxRecords) {
         for update in updates.as_slice() {
             match self.indices.entry(update.keyword()) {
                 Entry::Occupied(entry) => self.records.0[*entry.get()] = update.clone(),
@@ -191,25 +191,17 @@ pub struct PaxExtension {
     pub position: u64,
     /// Whether this extension has local or global scope.
     pub kind: PaxKind,
-    records: SharedPaxRecords,
+    pub(super) records: SharedPaxRecords,
 }
 
 impl PaxExtension {
-    pub(crate) fn new(position: u64, kind: PaxKind, records: SharedPaxRecords) -> Self {
-        Self {
-            position,
-            kind,
-            records,
-        }
-    }
-
     /// Returns the parsed pax records in archive order.
     pub fn records(&self) -> &[PaxRecord] {
         self.records.as_slice()
     }
 }
 
-/// Unified pax metadata state applicable to one ordinary member.
+/// Unified pax extension state applicable to one ordinary member.
 ///
 /// Effective values apply local records over the active global state using
 /// standard last-record-wins and deletion semantics. [`Self::extensions`]
@@ -219,14 +211,14 @@ impl PaxExtension {
 /// member whose global state could differ.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaxState<'global> {
-    global_records: Option<&'global GlobalPaxRecords>,
+    global_records: &'global GlobalPaxRecords,
     global_extensions: Vec<PaxExtension>,
     local_extension: Option<PaxExtension>,
 }
 
 impl<'global> PaxState<'global> {
     pub(crate) fn new(
-        global_records: Option<&'global GlobalPaxRecords>,
+        global_records: &'global GlobalPaxRecords,
         global_extensions: Vec<PaxExtension>,
         local_extension: Option<PaxExtension>,
     ) -> Self {
@@ -269,10 +261,7 @@ impl<'global> PaxState<'global> {
             .local_extension
             .iter()
             .flat_map(|extension| extension.records().iter().rev());
-        let mut global = self
-            .global_records
-            .into_iter()
-            .flat_map(|global| global.records.as_slice());
+        let mut global = self.global_records.records.as_slice().iter();
         std::iter::from_fn(move || {
             local
                 .find(|record| seen.insert(record.keyword()))
@@ -283,9 +272,25 @@ impl<'global> PaxState<'global> {
         })
     }
 
+    /// Returns the effective pax `path` value, including an explicit deletion.
+    pub fn path(&self) -> Option<&PaxValue<PaxString>> {
+        match self.effective_record(&PaxKeyword::Path)? {
+            PaxRecord::Path(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Returns the effective pax `linkpath` value, including an explicit deletion.
+    pub fn link_path(&self) -> Option<&PaxValue<PaxString>> {
+        match self.effective_record(&PaxKeyword::LinkPath)? {
+            PaxRecord::LinkPath(value) => Some(value),
+            _ => None,
+        }
+    }
+
     pub(super) fn effective_size<'records>(
         local_records: Option<&'records PaxRecords>,
-        global_records: Option<&'records GlobalPaxRecords>,
+        global_records: &'records GlobalPaxRecords,
     ) -> Option<&'records PaxValue<u64>> {
         Self::effective_record_from(local_records, global_records, &PaxKeyword::Size).and_then(
             |record| match record {
@@ -297,12 +302,12 @@ impl<'global> PaxState<'global> {
 
     pub(super) fn effective_record_from<'records>(
         local_records: Option<&'records PaxRecords>,
-        global_records: Option<&'records GlobalPaxRecords>,
+        global_records: &'records GlobalPaxRecords,
         keyword: &PaxKeyword,
     ) -> Option<&'records PaxRecord> {
         local_records
             .and_then(|records| records.get(keyword))
-            .or_else(|| global_records.and_then(|records| records.get(keyword)))
+            .or_else(|| global_records.get(keyword))
     }
 }
 
@@ -336,12 +341,22 @@ pub enum PaxString {
     Binary(Arc<[u8]>),
 }
 
+impl PaxString {
+    /// Returns the original bytes in either encoding.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Utf8(value) => value.as_bytes(),
+            Self::Binary(value) => value,
+        }
+    }
+}
+
 /// A parsed pax value, including an explicit deletion tombstone.
 ///
 /// Deletion tombstones are needed because pax has special semantics for
 /// empty (i.e. deleted) pax records: they're considered to delete
 /// "any header block field, previously entered extended header value, or global
-/// extended header value of the same name."
+/// extended header value of the same name." (pax specification, "pax Extended Header")
 ///
 /// This is a distinct state from "missing," which allows for fallbacks to
 /// e.g. global pax headers or the equivalent ustar field.
@@ -619,10 +634,6 @@ impl PaxRecords {
             .rev()
             .find(|record| record.keyword() == *keyword)
     }
-
-    pub(super) fn apply_global(&self, active: &mut Option<GlobalPaxRecords>) {
-        active.get_or_insert_default().apply(self);
-    }
 }
 
 impl PaxValue<Arc<str>> {
@@ -721,8 +732,6 @@ fn decimal_u64(value: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
-
     use super::*;
     use crate::test_support::{raw_record, record};
 
@@ -761,14 +770,18 @@ mod tests {
         }
     }
 
-    fn global_state(records: Vec<PaxRecord>) -> Option<GlobalPaxRecords> {
-        let mut active = None;
-        PaxRecords(records).apply_global(&mut active);
+    fn global_state(records: Vec<PaxRecord>) -> GlobalPaxRecords {
+        let mut active = GlobalPaxRecords::default();
+        active.apply(&PaxRecords(records));
         active
     }
 
     fn extension(position: u64, kind: PaxKind, records: Vec<PaxRecord>) -> PaxExtension {
-        PaxExtension::new(position, kind, Arc::new(PaxRecords(records)))
+        PaxExtension {
+            position,
+            kind,
+            records: Arc::new(PaxRecords(records)),
+        }
     }
 
     #[test]
@@ -814,7 +827,7 @@ mod tests {
         ] {
             let global = global_state(case.global);
             let state = PaxState::new(
-                global.as_ref(),
+                &global,
                 Vec::new(),
                 case.local
                     .map(|records| extension(0, PaxKind::Local, records)),
@@ -833,8 +846,9 @@ mod tests {
             );
         }
 
+        let global = GlobalPaxRecords::default();
         let state = PaxState::new(
-            None,
+            &global,
             vec![
                 extension(3, PaxKind::Global, vec![vendor("first", "value")]),
                 extension(7, PaxKind::Global, vec![vendor("second", "value")]),
@@ -859,35 +873,15 @@ mod tests {
     }
 
     #[test]
-    fn updates_effective_global_state_in_place() {
-        let physical_records = Arc::new(PaxRecords(vec![comment("initial")]));
-        let mut active = None;
-        physical_records.apply_global(&mut active);
-        let initial_state = ptr::from_ref(active.as_ref().expect("global state should exist"));
-
-        PaxRecords(vec![vendor("attribute", "value")]).apply_global(&mut active);
-
-        assert_eq!(
-            ptr::from_ref(active.as_ref().expect("global state should exist")),
-            initial_state
-        );
-        assert_eq!(physical_records.as_slice(), [comment("initial")]);
-    }
-
-    #[test]
     fn global_deletions_remain_effective_tombstones() {
-        let initial = Arc::new(PaxRecords(vec![
+        let mut active = global_state(vec![
             PaxRecord::Path(PaxValue::Value(utf8("global"))),
             vendor("kept", "value"),
-        ]));
-        let deletion = Arc::new(PaxRecords(vec![PaxRecord::Path(PaxValue::Deleted)]));
-        let mut active = None;
-        initial.apply_global(&mut active);
-        deletion.apply_global(&mut active);
+        ]);
+        active.apply(&PaxRecords(vec![PaxRecord::Path(PaxValue::Deleted)]));
 
-        let active_records = active.as_ref().expect("global state should exist");
-        assert_eq!(active_records.records.as_slice().len(), 2);
-        let state = PaxState::new(active.as_ref(), Vec::new(), None);
+        assert_eq!(active.records.as_slice().len(), 2);
+        let state = PaxState::new(&active, Vec::new(), None);
         assert_eq!(
             state.effective_record(&PaxKeyword::Path),
             Some(&PaxRecord::Path(PaxValue::Deleted))
@@ -1076,9 +1070,7 @@ mod tests {
             vendor("second", "kept"),
             security("old"),
         ]);
-        let update = Arc::new(PaxRecords(vec![vendor("first", "new"), security("new")]));
-        update.apply_global(&mut active);
-        let active = active.as_ref().expect("global state should exist");
+        active.apply(&PaxRecords(vec![vendor("first", "new"), security("new")]));
         assert_eq!(active.records.as_slice().len(), 3);
         assert_eq!(
             active.get(&PaxKeyword::Vendor {

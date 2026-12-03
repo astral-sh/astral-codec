@@ -1,7 +1,7 @@
 //! Lossless, block-oriented tar streaming.
 //!
-//! This API emits one frame for each accepted non-terminator physical
-//! tar block and preserves each source block verbatim.
+//! This API emits one frame for each physical tar block before the end marker
+//! and preserves each emitted block verbatim.
 //!
 //! The following Mermaid diagram describes the state machine:
 //!
@@ -49,7 +49,7 @@
 //!     GnuHeader --> ReadingGnu: nonempty L or K
 //!     GnuHeader --> GnuMemberData: member data
 //!     GnuHeader --> GnuBoundary: empty member
-//!     ReadingGnu --> AwaitingGnuMember: metadata payload complete
+//!     ReadingGnu --> AwaitingGnuMember: extension payload complete
 //!     AwaitingGnuMember --> ReadingGnu: nonempty extension of the other kind
 //!     AwaitingGnuMember --> GnuMemberData: member data
 //!     AwaitingGnuMember --> GnuBoundary: empty member
@@ -60,8 +60,11 @@
 //! GnuBoundary --> AwaitingSecondZero: first zero block
 //! GnuHeader --> Failed: zero-length L or K
 //! AwaitingGnuMember --> Failed: zero-length or duplicate L or K
-//! AwaitingSecondZero --> Complete: second zero block
+//! AwaitingSecondZero --> Complete: second zero block, ignore trailing data
+//! AwaitingSecondZero --> ReadingPadding: second zero block, validate trailing data
 //! AwaitingSecondZero --> Failed: nonzero block or EOF
+//! ReadingPadding --> Complete: EOF at a block boundary
+//! ReadingPadding --> Failed: invalid or excess padding
 //! Complete --> [*]
 //! Failed --> [*]
 //!
@@ -84,17 +87,19 @@ use tokio::io::{AsyncRead, ReadBuf};
 use crate::{
     ArchiveFormat, BLOCK_SIZE, Block, DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE,
     DEFAULT_MAX_GNU_EXTENSION_SIZE, DEFAULT_MAX_PAX_EXTENSION_SIZE, FrameError, FrameErrorInner,
-    GnuKind, HdrCharset, PaxError, PaxKeyword, PaxKind, PaxRecord, PaxState, PaxValue, UstarKind,
+    GnuKind, PaxError, PaxExtension, PaxKeyword, PaxKind, PaxRecord, PaxState, PaxValue,
+    TrailingDataPolicy, UstarKind,
     header::{
         CHECKSUM_RANGE, GID_RANGE, GNAME_RANGE, GNU_IDENTITY, IDENTITY_RANGE, LINK_NAME_RANGE,
-        MODE_RANGE, MTIME_RANGE, NAME_RANGE, PREFIX_RANGE, SIZE_RANGE, TYPEFLAG_OFFSET, UID_RANGE,
-        UNAME_RANGE, USTAR_IDENTITY, XSTAR_MAGIC, checksum, is_all_nul, parse_number, parse_octal,
+        MODE_RANGE, MTIME_RANGE, NAME_RANGE, NumericFormat, PREFIX_RANGE, SIZE_RANGE,
+        TYPEFLAG_OFFSET, UID_RANGE, UNAME_RANGE, USTAR_IDENTITY, XSTAR_MAGIC, checksum, is_all_nul,
+        parse_octal,
     },
     pax::{GlobalPaxRecords, PaxRecords, SharedPaxRecords},
 };
 
 /// Represents a single non-terminator physical block in a tar stream.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Frame {
     /// A local or global pax extended header block.
     Pax(PaxFrame),
@@ -119,7 +124,7 @@ pub struct PaxFrame {
     pub payload_size: u64,
 }
 
-/// A GNU metadata extension header block.
+/// A GNU extension header block.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GnuFrame {
     /// The absolute byte position of this block in the source stream.
@@ -128,7 +133,7 @@ pub struct GnuFrame {
     pub block: Block,
     /// The GNU extension kind.
     pub kind: GnuKind,
-    /// The number of metadata payload bytes following the header. Always greater than zero.
+    /// The number of payload bytes following the header. Always greater than zero.
     pub payload_size: u64,
 }
 
@@ -166,7 +171,7 @@ impl HeaderFrame {
         block: Block,
         declared_size: u64,
         local_records: Option<&PaxRecords>,
-        global_records: Option<&GlobalPaxRecords>,
+        global_records: &GlobalPaxRecords,
         policy: &StreamPolicy,
     ) -> Result<Self, FrameError> {
         // A local `linkpath` can supply a target or, if empty, suppress the global
@@ -177,23 +182,7 @@ impl HeaderFrame {
         );
         let kind = UstarKind::from_header(position, &block, has_linkpath)?;
 
-        // Some real-world pax writers encode absent ordinary-header metadata as
-        // all NULs. The compatibility policy may accept these empty fields; every
-        // populated fallback remains subject to strict validation.
-        let parse_numeric_field = |field, range: Range<usize>| {
-            Self::parse_numeric_field(
-                position,
-                ArchiveFormat::Pax,
-                field,
-                &block[range],
-                policy.allow_all_nul_numeric_fields,
-            )
-        };
-        let mode = parse_numeric_field("mode", MODE_RANGE)?;
-        let uid = parse_numeric_field("uid", UID_RANGE)?;
-        let gid = parse_numeric_field("gid", GID_RANGE)?;
-        let mtime = parse_numeric_field("mtime", MTIME_RANGE)?;
-
+        let fields = NumericFields::parse(position, &block, ArchiveFormat::Pax, policy)?;
         Self::validate_owner_names(position, &block, policy)?;
 
         // POSIX pax deliberately leaves the representation of device numbers unspecified.
@@ -205,7 +194,7 @@ impl HeaderFrame {
             Ok(declared_size),
             |size| match size {
                 PaxValue::Value(size) => Ok(*size),
-                PaxValue::Deleted => Err(FrameError::deleted_pax_metadata(position, "size")),
+                PaxValue::Deleted => Err(FrameError::deleted_pax_record(position, "size")),
             },
         )?;
         validate_pax_member_size(position, kind, declared_size, effective_size, policy)?;
@@ -217,10 +206,10 @@ impl HeaderFrame {
             kind,
             declared_size,
             effective_size,
-            mode,
-            uid,
-            gid,
-            mtime,
+            mode: fields.mode,
+            uid: fields.uid,
+            gid: fields.gid,
+            mtime: fields.mtime,
         })
     }
 
@@ -233,19 +222,7 @@ impl HeaderFrame {
     ) -> Result<Self, FrameError> {
         let kind = UstarKind::from_header(position, &block, has_long_link)?;
         validate_gnu_member_size(position, kind, declared_size)?;
-        let parse_numeric_field = |field, range: Range<usize>| {
-            Self::parse_numeric_field(
-                position,
-                ArchiveFormat::Gnu,
-                field,
-                &block[range],
-                policy.allow_all_nul_numeric_fields,
-            )
-        };
-        let mode = parse_numeric_field("mode", MODE_RANGE)?;
-        let uid = parse_numeric_field("uid", UID_RANGE)?;
-        let gid = parse_numeric_field("gid", GID_RANGE)?;
-        let mtime = parse_numeric_field("mtime", MTIME_RANGE)?;
+        let fields = NumericFields::parse(position, &block, ArchiveFormat::Gnu, policy)?;
         Self::validate_owner_names(position, &block, policy)?;
 
         Ok(Self {
@@ -255,10 +232,10 @@ impl HeaderFrame {
             kind,
             declared_size,
             effective_size: declared_size,
-            mode,
-            uid,
-            gid,
-            mtime,
+            mode: fields.mode,
+            uid: fields.uid,
+            gid: fields.gid,
+            mtime: fields.mtime,
         })
     }
 
@@ -281,35 +258,24 @@ impl HeaderFrame {
         Ok(())
     }
 
-    fn parse_numeric_field(
-        position: u64,
-        format: ArchiveFormat,
-        field: &'static str,
-        bytes: &[u8],
-        allow_all_nul_numeric_fields: bool,
-    ) -> Result<Option<u64>, FrameError> {
-        if allow_all_nul_numeric_fields && is_all_nul(bytes) {
-            return Ok(None);
-        }
-        parse_number(format, bytes).map(Some).ok_or_else(|| {
-            FrameError::at(
-                position,
-                FrameErrorInner::InvalidNumericField {
-                    field,
-                    found: bytes.to_vec(),
-                },
-            )
-        })
+    /// Returns the bytes before the first NUL, or the whole field if it has none.
+    pub(crate) fn string_field(&self, range: Range<usize>) -> &[u8] {
+        let field = &self.block[range];
+        let end = field
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(field.len());
+        &field[..end]
     }
 
     pub(crate) fn copy_header_path_into(&self, path: &mut Vec<u8>) {
         path.clear();
-        let name = trim_nul(&self.block[NAME_RANGE]);
+        let name = self.string_field(NAME_RANGE);
         if self.format == ArchiveFormat::Gnu {
             path.extend_from_slice(name);
             return;
         }
-        let prefix = trim_nul(&self.block[PREFIX_RANGE]);
+        let prefix = self.string_field(PREFIX_RANGE);
         if !prefix.is_empty() {
             path.extend_from_slice(prefix);
             path.push(b'/');
@@ -318,12 +284,61 @@ impl HeaderFrame {
     }
 }
 
+/// Numeric fields in a UStar/pax or GNU header.
+struct NumericFields {
+    mode: Option<u64>,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    mtime: Option<u64>,
+}
+
+impl NumericFields {
+    fn parse(
+        position: u64,
+        block: &Block,
+        format: ArchiveFormat,
+        policy: &StreamPolicy,
+    ) -> Result<Self, FrameError> {
+        // These fields have no meaning on pax extended headers. Validate them
+        // when populated, but always allow writers to leave them all NUL.
+        let allow_all_nul = policy.allow_all_nul_numeric_fields
+            || (format == ArchiveFormat::Pax && matches!(block[TYPEFLAG_OFFSET], b'x' | b'g'));
+        let parse = |encoding: NumericFormat, field, range: Range<usize>| {
+            let bytes = &block[range];
+            if allow_all_nul && is_all_nul(bytes) {
+                return Ok(None);
+            }
+            encoding.parse(bytes).map(Some).ok_or_else(|| {
+                FrameError::at(
+                    position,
+                    FrameErrorInner::InvalidNumericField {
+                        field,
+                        found: bytes.to_vec(),
+                    },
+                )
+            })
+        };
+        let encoding = NumericFormat::from(format);
+        let owner_id_format = if policy.allow_pax_base256_uid_and_gid {
+            NumericFormat::Gnu
+        } else {
+            encoding
+        };
+        Ok(Self {
+            mode: parse(encoding, "mode", MODE_RANGE)?,
+            uid: parse(owner_id_format, "uid", UID_RANGE)?,
+            gid: parse(owner_id_format, "gid", GID_RANGE)?,
+            mtime: parse(encoding, "mtime", MTIME_RANGE)?,
+        })
+    }
+}
+
 /// The payload entry to which a data block belongs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataOwner {
     /// Payload bytes belonging to a pax extended header.
     Pax(PaxKind),
-    /// Payload bytes belonging to a GNU metadata extension.
+    /// Payload bytes belonging to a GNU extension.
     Gnu(GnuKind),
     /// Payload bytes belonging to an ordinary archive member.
     Member,
@@ -333,7 +348,7 @@ pub enum DataOwner {
 ///
 /// This can be "real" data for e.g. a file member, or it can be the payload of a pax
 /// or GNU header.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DataFrame {
     /// The absolute byte position of this block in the source stream.
     pub position: u64,
@@ -341,13 +356,13 @@ pub struct DataFrame {
     pub block: Block,
     /// The number of meaningful payload bytes in this block.
     pub len: usize,
-    /// Whether this block carries metadata-extension or member data.
+    /// Whether this block carries extension or member data.
     pub owner: DataOwner,
-    /// Parsed records completed by this final pax payload block.
+    /// Positioned extension completed by this final pax payload block.
     ///
     /// This is `Some` only for the last data block belonging to a local or
     /// global pax header; other payload data carries `None`.
-    completed_pax_records: Option<SharedPaxRecords>,
+    pub(super) completed_pax_extension: Option<PaxExtension>,
 }
 
 impl DataFrame {
@@ -356,13 +371,9 @@ impl DataFrame {
     /// This returns `Some` only for the last data block belonging to a local
     /// or global pax header.
     pub fn completed_pax_records(&self) -> Option<&[PaxRecord]> {
-        self.completed_pax_records
-            .as_deref()
-            .map(PaxRecords::as_slice)
-    }
-
-    pub(crate) fn into_completed_pax_records(self) -> Option<SharedPaxRecords> {
-        self.completed_pax_records
+        self.completed_pax_extension
+            .as_ref()
+            .map(PaxExtension::records)
     }
 }
 
@@ -386,16 +397,28 @@ pub(super) enum State {
         remaining: u64,
         pending: PendingGnu,
     },
-    /// GNU metadata is pending; accept another distinct extension or its member.
+    /// GNU extension is pending; accept another distinct extension or its member.
     AwaitingGnuMember { pending: PendingGnu },
     /// Consume the payload blocks declared for an ordinary member.
     ReadingMember { remaining: u64 },
     /// The first zero end marker was read; require the second zero block.
     AwaitingSecondZero,
-    /// A valid two-block end marker was consumed; no further input is examined.
+    /// Check for zero padding through the end of the final record and require EOF.
+    ReadingPadding { blocking_factor: u8 },
+    /// The end marker and any required trailing data checks are complete.
     Complete,
     /// An error has been emitted; subsequent polls return end-of-stream.
     Failed,
+}
+
+impl State {
+    fn for_member_payload(remaining: u64) -> Self {
+        if remaining == 0 {
+            Self::AwaitingHeader
+        } else {
+            Self::ReadingMember { remaining }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -415,28 +438,40 @@ struct MemberChunk {
 /// Controls limits and compatibility accepted by a tar frame stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamPolicy {
+    trailing_data_policy: TrailingDataPolicy,
     max_pax_extension_size: u64,
     max_global_pax_extensions_size: u64,
     allow_pax_hardlink_linkdata: bool,
     allow_all_nul_numeric_fields: bool,
     allow_header_uname_and_gname_without_terminator: bool,
+    allow_pax_base256_uid_and_gid: bool,
+    pub(super) allow_gnu_extensions_without_terminator: bool,
     max_gnu_extension_size: u64,
 }
 
 impl Default for StreamPolicy {
     fn default() -> Self {
         Self {
+            trailing_data_policy: TrailingDataPolicy::default(),
             max_pax_extension_size: DEFAULT_MAX_PAX_EXTENSION_SIZE,
             max_global_pax_extensions_size: DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE,
             allow_pax_hardlink_linkdata: false,
             allow_all_nul_numeric_fields: true,
             allow_header_uname_and_gname_without_terminator: false,
+            allow_pax_base256_uid_and_gid: false,
+            allow_gnu_extensions_without_terminator: false,
             max_gnu_extension_size: DEFAULT_MAX_GNU_EXTENSION_SIZE,
         }
     }
 }
 
 impl StreamPolicy {
+    /// Sets the policy for data following the two-block end-of-archive marker.
+    pub fn trailing_data_policy(mut self, policy: TrailingDataPolicy) -> Self {
+        self.trailing_data_policy = policy;
+        self
+    }
+
     /// Sets the maximum size for each pax extension.
     ///
     /// A local or global header that declares a larger payload is rejected
@@ -491,6 +526,25 @@ impl StreamPolicy {
         self
     }
 
+    /// Configures whether pax/ustar header `uid` and `gid` fields may use GNU base-256 encoding.
+    ///
+    /// This compatibility option is disabled by default. GNU headers always
+    /// accept base-256 numbers. Every other pax/ustar numeric field must still
+    /// be octal.
+    pub fn allow_pax_base256_uid_and_gid(mut self, allow: bool) -> Self {
+        self.allow_pax_base256_uid_and_gid = allow;
+        self
+    }
+
+    /// Configures whether GNU long-name and long-link payloads may omit their NUL terminators.
+    ///
+    /// This compatibility option is disabled by default. Enabling it accepts
+    /// the whole payload as the value when it contains no NUL byte.
+    pub fn allow_gnu_extensions_without_terminator(mut self, allow: bool) -> Self {
+        self.allow_gnu_extensions_without_terminator = allow;
+        self
+    }
+
     /// Configures the maximum size accepted for each GNU extension.
     ///
     /// A GNU extension member that declares a larger payload is rejected before
@@ -504,16 +558,13 @@ impl StreamPolicy {
 
 /// A strict stream of POSIX-pax or GNU frames sourced from an underlying reader.
 pub struct TarStream<R> {
-    /// Our current stream position.
-    pub(super) position: u64,
-    /// Our interior source.
-    pub(super) inner: R,
+    input: BlockReader<R>,
     pub(super) block: Block,
     pub(super) block_len: usize,
     pub(super) format: Option<ArchiveFormat>,
-    /// The currently effective global pax records, if any.
-    pub(super) global_pax_records: Option<GlobalPaxRecords>,
-    policy: StreamPolicy,
+    /// The currently effective global pax records.
+    global_pax_records: GlobalPaxRecords,
+    pub(super) policy: StreamPolicy,
     global_pax_extensions_size: u64,
     member_chunk: MemberChunk,
     pub(super) state: State,
@@ -523,12 +574,14 @@ impl<R> TarStream<R> {
     /// Creates a new [`TarStream`] from the given reader.
     pub fn new(reader: R) -> Self {
         Self {
-            position: 0,
-            inner: reader,
+            input: BlockReader {
+                reader,
+                position: 0,
+            },
             block: [0; BLOCK_SIZE],
             block_len: 0,
             format: None,
-            global_pax_records: None,
+            global_pax_records: GlobalPaxRecords::default(),
             policy: StreamPolicy::default(),
             global_pax_extensions_size: 0,
             member_chunk: MemberChunk::default(),
@@ -553,12 +606,33 @@ impl<R> TarStream<R> {
 impl<R: AsyncRead + Unpin> TarStream<R> {
     /// Returns the next non-terminator physical archive frame.
     ///
-    /// Reaching the end of the archive returns [`None`]. A framing error fuses
+    /// Reaching the end of the archive returns [`None`] after applying the
+    /// configured [`TrailingDataPolicy`]. A framing error fuses
     /// this reader, so every subsequent call also returns [`None`]. Cancelling
     /// this operation retains any partial block for the next call.
     pub async fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
-        let result = poll_fn(|context| self.poll_next_frame(context)).await;
+        let result = self.next_frame_inner().await;
         self.fail_on_error(result)
+    }
+
+    async fn next_frame_inner(&mut self) -> Result<Option<Frame>, FrameError> {
+        loop {
+            match self.state {
+                State::Complete | State::Failed => return Ok(None),
+                State::ReadingPadding { blocking_factor } => {
+                    self.input
+                        .read_padding(&mut self.block, blocking_factor)
+                        .await?;
+                    self.state = State::Complete;
+                    return Ok(None);
+                }
+                _ => {}
+            }
+            let position = poll_fn(|context| self.poll_fill_block(context)).await?;
+            if let Some(frame) = self.process_block(position, self.block)? {
+                return Ok(Some(frame));
+            }
+        }
     }
 
     /// Reads one ordinary-member payload block without constructing a [`Frame`].
@@ -593,7 +667,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         }
         let position = poll_fn(|context| self.poll_fill_block(context)).await?;
         let meaningful_len = remaining.min(BLOCK_SIZE as u64) as usize;
-        self.state = member_payload_state(remaining - meaningful_len as u64);
+        self.state = State::for_member_payload(remaining - meaningful_len as u64);
         Ok(Some((position, meaningful_len)))
     }
 
@@ -625,7 +699,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             .checked_next_multiple_of(BLOCK_SIZE)
             .ok_or_else(|| {
                 FrameError::arithmetic_overflow(
-                    self.position,
+                    self.input.position,
                     "member payload chunk physical length",
                 )
             })?;
@@ -648,10 +722,8 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             chunk.unread.end = len;
         }
         let physical_len = poll_fn(|context| {
-            poll_read_blocks(
+            self.input.poll_read_blocks(
                 context,
-                &mut self.inner,
-                &mut self.position,
                 &mut chunk.buffer[..read_len],
                 &mut chunk.unread.end,
             )
@@ -661,7 +733,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         let remaining = remaining - meaningful_len as u64;
         if physical_len < read_len {
             return Err(FrameError::truncated_payload(
-                self.position,
+                self.input.position,
                 DataOwner::Member,
                 remaining,
             ));
@@ -677,7 +749,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         chunk.buffer.truncate(meaningful_len);
         std::mem::swap(buffer, &mut chunk.buffer);
         chunk.buffer.clear();
-        self.state = member_payload_state(remaining);
+        self.state = State::for_member_payload(remaining);
         Ok(true)
     }
 
@@ -693,7 +765,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             State::ReadingMember { remaining } => Ok(remaining),
             State::AwaitingHeader => Ok(0),
             _ => Err(FrameError::unexpected_order(
-                self.position,
+                self.input.position,
                 "ordinary member payload",
                 "parser state without member payload",
             )),
@@ -701,14 +773,12 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
     }
 
     /// Fills `self.block` and returns its starting position.
-    fn poll_fill_block(&mut self, cx: &mut Context<'_>) -> Poll<Result<u64, FrameError>> {
-        let position = self.position;
-        let read = ready!(poll_read_blocks(
-            cx,
-            &mut self.inner,
-            &mut self.position,
+    fn poll_fill_block(&mut self, context: &mut Context<'_>) -> Poll<Result<u64, FrameError>> {
+        let position = self.input.position;
+        let read = ready!(self.input.poll_read_blocks(
+            context,
             &mut self.block,
-            &mut self.block_len,
+            &mut self.block_len
         ))?;
         if read == 0 {
             return Poll::Ready(Err(self.handle_eof()));
@@ -736,17 +806,19 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                 remaining: *remaining,
             },
             State::AwaitingGnuMember { .. } => FrameErrorInner::UnexpectedEof {
-                expected: "ordinary GNU member header after a GNU metadata extension",
+                expected: "ordinary GNU member header after a GNU extension",
             },
             State::ReadingMember { remaining } => FrameErrorInner::TruncatedPayload {
                 owner: DataOwner::Member,
                 remaining: *remaining,
             },
-            State::Complete | State::Failed => FrameErrorInner::UnexpectedEof {
-                expected: "no further input",
-            },
+            State::ReadingPadding { .. } | State::Complete | State::Failed => {
+                FrameErrorInner::UnexpectedEof {
+                    expected: "no further input",
+                }
+            }
         };
-        FrameError::at(self.position, inner)
+        FrameError::at(self.input.position, inner)
     }
 
     fn process_block(&mut self, position: u64, block: Block) -> Result<Option<Frame>, FrameError> {
@@ -769,17 +841,11 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                 let len = remaining.min(BLOCK_SIZE as u64) as usize;
                 payload.extend_from_slice(&block[..len]);
                 remaining -= len as u64;
-                let completed_pax_records = if remaining == 0 {
+                let completed_pax_extension = if remaining == 0 {
                     let records = Arc::new(
-                        PaxRecords::parse(
-                            &payload,
-                            self.global_pax_records
-                                .as_ref()
-                                .map_or(HdrCharset::Utf8, GlobalPaxRecords::hdrcharset),
-                        )
-                        .map_err(|source| {
-                            FrameError::invalid_pax_record(header_position, source)
-                        })?,
+                        PaxRecords::parse(&payload, self.global_pax_records.hdrcharset()).map_err(
+                            |source| FrameError::invalid_pax_record(header_position, source),
+                        )?,
                     );
                     match kind {
                         PaxKind::Local => {
@@ -788,11 +854,15 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                             };
                         }
                         PaxKind::Global => {
-                            records.apply_global(&mut self.global_pax_records);
+                            self.global_pax_records.apply(&records);
                             self.state = State::AwaitingHeader;
                         }
                     }
-                    Some(records)
+                    Some(PaxExtension {
+                        position: header_position,
+                        kind,
+                        records,
+                    })
                 } else {
                     self.state = State::ReadingPax {
                         kind,
@@ -807,7 +877,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                     block,
                     len,
                     owner: DataOwner::Pax(kind),
-                    completed_pax_records,
+                    completed_pax_extension,
                 })))
             }
             State::AwaitingUstarHeader { records } => {
@@ -850,14 +920,14 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                     block,
                     len,
                     owner: DataOwner::Gnu(kind),
-                    completed_pax_records: None,
+                    completed_pax_extension: None,
                 })))
             }
             State::AwaitingGnuMember { pending } => {
                 if is_zero_block(&block) {
                     return Err(FrameError::unexpected_order(
                         position,
-                        "ordinary GNU member header after a GNU metadata extension",
+                        "ordinary GNU member header after a GNU extension",
                         "end-of-archive marker",
                     ));
                 }
@@ -868,27 +938,32 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             State::ReadingMember { mut remaining } => {
                 let len = remaining.min(BLOCK_SIZE as u64) as usize;
                 remaining -= len as u64;
-                self.state = member_payload_state(remaining);
+                self.state = State::for_member_payload(remaining);
                 Ok(Some(Frame::Data(DataFrame {
                     position,
                     block,
                     len,
                     owner: DataOwner::Member,
-                    completed_pax_records: None,
+                    completed_pax_extension: None,
                 })))
             }
             State::AwaitingSecondZero => {
                 if !is_zero_block(&block) {
                     return Err(FrameError::at(position, FrameErrorInner::InvalidEndMarker));
                 }
-                self.state = State::Complete;
+                self.state = match self.policy.trailing_data_policy {
+                    TrailingDataPolicy::Strict => State::ReadingPadding { blocking_factor: 1 },
+                    TrailingDataPolicy::BlockingFactor(blocking_factor) => State::ReadingPadding {
+                        blocking_factor: blocking_factor.max(1),
+                    },
+                    TrailingDataPolicy::Ignore => State::Complete,
+                };
                 Ok(None)
             }
-            State::Complete => {
-                self.state = State::Complete;
+            state @ (State::ReadingPadding { .. } | State::Complete | State::Failed) => {
+                self.state = state;
                 Ok(None)
             }
-            State::Failed => Ok(None),
         }
     }
 
@@ -960,6 +1035,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         payload_size: u64,
         kind: PaxKind,
     ) -> Result<Frame, FrameError> {
+        NumericFields::parse(position, &block, ArchiveFormat::Pax, &self.policy)?;
         if payload_size > self.policy.max_pax_extension_size {
             return Err(FrameError::at(
                 position,
@@ -1027,10 +1103,10 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             block,
             parsed.size,
             local_pax_records.as_deref(),
-            self.global_pax_records.as_ref(),
+            &self.global_pax_records,
             &self.policy,
         )?;
-        self.state = member_payload_state(frame.effective_size);
+        self.state = State::for_member_payload(frame.effective_size);
         Ok(Frame::Header(frame))
     }
 
@@ -1048,7 +1124,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         };
         if let Some(kind) = extension {
             if parsed.size == 0 {
-                return Err(FrameError::invalid_gnu_metadata(
+                return Err(FrameError::invalid_gnu_extension(
                     position,
                     kind,
                     "declared payload size is zero",
@@ -1061,8 +1137,8 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             if *already_seen {
                 return Err(FrameError::unexpected_order(
                     position,
-                    "ordinary GNU member header or the other GNU metadata extension",
-                    "duplicate GNU metadata extension",
+                    "ordinary GNU member header or the other GNU extension",
+                    "duplicate GNU extension",
                 ));
             }
             if parsed.size > self.policy.max_gnu_extension_size {
@@ -1096,27 +1172,100 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             pending.long_link,
             &self.policy,
         )?;
-        self.state = member_payload_state(frame.effective_size);
+        self.state = State::for_member_payload(frame.effective_size);
         Ok(Frame::Header(frame))
     }
+}
 
-    fn poll_next_frame(
+/// Reads physical tar blocks and validates final record padding.
+struct BlockReader<R> {
+    reader: R,
+    /// Bytes consumed by the framer. A cancelled block read can have buffered bytes beyond this point.
+    position: u64,
+}
+
+impl<R: AsyncRead + Unpin> BlockReader<R> {
+    /// Fills a block-aligned buffer or stops at EOF. Returns the length in bytes
+    /// of all complete blocks, including any retained from a wider read.
+    /// Polls the reader directly to avoid a nested future per 512-byte block
+    /// when streaming a member with `next_block`.
+    fn poll_read_blocks(
         &mut self,
         context: &mut Context<'_>,
-    ) -> Poll<Result<Option<Frame>, FrameError>> {
-        loop {
-            if matches!(self.state, State::Complete | State::Failed) {
-                return Poll::Ready(Ok(None));
+        buffer: &mut [u8],
+        filled: &mut usize,
+    ) -> Poll<Result<usize, FrameError>> {
+        while *filled < buffer.len() {
+            let position = self.position_after(*filled)?;
+            let mut buffer = ReadBuf::new(&mut buffer[*filled..]);
+            ready!(Pin::new(&mut self.reader).poll_read(context, &mut buffer))
+                .map_err(|source| FrameError::at(position, FrameErrorInner::Io { source }))?;
+            let read = buffer.filled().len();
+            if read == 0 {
+                break;
             }
-
-            let position = ready!(self.poll_fill_block(context))?;
-
-            match self.process_block(position, self.block) {
-                Ok(Some(frame)) => return Poll::Ready(Ok(Some(frame))),
-                Ok(None) => continue,
-                Err(error) => return Poll::Ready(Err(error)),
-            }
+            *filled += read;
         }
+        let partial_len = *filled % BLOCK_SIZE;
+        let complete_len = *filled - partial_len;
+        self.position = self.position_after(complete_len)?;
+        if complete_len < buffer.len() && partial_len != 0 {
+            return Poll::Ready(Err(FrameError::at(
+                self.position,
+                FrameErrorInner::IncompleteBlock { read: partial_len },
+            )));
+        }
+        Poll::Ready(Ok(complete_len))
+    }
+
+    async fn read_padding(
+        &mut self,
+        block: &mut Block,
+        blocking_factor: u8,
+    ) -> Result<(), FrameError> {
+        let record_size = u64::from(blocking_factor) * BLOCK_SIZE as u64;
+        while !self.position.is_multiple_of(record_size) {
+            let partial = (self.position % BLOCK_SIZE as u64) as usize;
+            let buffer = &mut block[..BLOCK_SIZE - partial];
+            let read = self.read_once(buffer).await?;
+            if read == 0 {
+                if partial != 0 {
+                    return Err(FrameError::at(
+                        self.position - partial as u64,
+                        FrameErrorInner::IncompleteBlock { read: partial },
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(offset) = buffer[..read].iter().position(|byte| *byte != 0) {
+                return Err(FrameError::at(
+                    self.position_after(offset)?,
+                    FrameErrorInner::TrailingData,
+                ));
+            }
+            self.position = self.position_after(read)?;
+        }
+        // At the record boundary even one more byte exceeds the padding limit.
+        if self.read_once(&mut block[..1]).await? != 0 {
+            return Err(FrameError::at(self.position, FrameErrorInner::TrailingData));
+        }
+        Ok(())
+    }
+
+    async fn read_once(&mut self, buffer: &mut [u8]) -> Result<usize, FrameError> {
+        let mut buffer = ReadBuf::new(buffer);
+        poll_fn(|cx| Pin::new(&mut self.reader).poll_read(cx, &mut buffer))
+            .await
+            .map_err(|source| FrameError::at(self.position, FrameErrorInner::Io { source }))?;
+        Ok(buffer.filled().len())
+    }
+
+    fn position_after(&self, len: usize) -> Result<u64, FrameError> {
+        let len = u64::try_from(len)
+            .map_err(|_| FrameError::arithmetic_overflow(self.position, "stream position"))?;
+        self.position
+            .checked_add(len)
+            .ok_or_else(|| FrameError::arithmetic_overflow(self.position, "stream position"))
     }
 }
 
@@ -1134,69 +1283,6 @@ trait TryFromFramed<T>: Sized {
 
 fn is_zero_block(block: &Block) -> bool {
     block.iter().all(|byte| *byte == 0)
-}
-
-fn trim_nul(bytes: &[u8]) -> &[u8] {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    &bytes[..end]
-}
-
-/// Fills a block-aligned buffer or stops at EOF. Returns the length in bytes
-/// of all complete blocks, including any retained from a wider read.
-fn poll_read_blocks<R: AsyncRead + Unpin>(
-    context: &mut Context<'_>,
-    reader: &mut R,
-    position: &mut u64,
-    buffer: &mut [u8],
-    filled: &mut usize,
-) -> Poll<Result<usize, FrameError>> {
-    let result = loop {
-        if *filled >= buffer.len() {
-            break Ok(());
-        }
-        let mut buffer = ReadBuf::new(&mut buffer[*filled..]);
-        match ready!(Pin::new(&mut *reader).poll_read(context, &mut buffer)) {
-            Err(source) => break Err(source),
-            Ok(()) if buffer.filled().is_empty() => break Ok(()),
-            Ok(()) => *filled += buffer.filled().len(),
-        }
-    };
-    let partial_len = *filled % BLOCK_SIZE;
-    let complete_len = *filled - partial_len;
-    let start = *position;
-    *position = checked_position(start, complete_len)?;
-    if let Err(source) = result {
-        return Poll::Ready(Err(FrameError::at(
-            checked_position(start, *filled)?,
-            FrameErrorInner::Io { source },
-        )));
-    }
-    if complete_len < buffer.len() && partial_len != 0 {
-        return Poll::Ready(Err(FrameError::at(
-            *position,
-            FrameErrorInner::IncompleteBlock { read: partial_len },
-        )));
-    }
-    Poll::Ready(Ok(complete_len))
-}
-
-fn member_payload_state(remaining: u64) -> State {
-    if remaining == 0 {
-        State::AwaitingHeader
-    } else {
-        State::ReadingMember { remaining }
-    }
-}
-
-fn checked_position(position: u64, len: usize) -> Result<u64, FrameError> {
-    let len = u64::try_from(len)
-        .map_err(|_| FrameError::arithmetic_overflow(position, "stream position"))?;
-    position
-        .checked_add(len)
-        .ok_or_else(|| FrameError::arithmetic_overflow(position, "stream position"))
 }
 
 impl TryFromFramed<&Block> for ParsedHeader {
@@ -1235,9 +1321,11 @@ impl TryFromFramed<&Block> for ParsedHeader {
         }
 
         let size_bytes: [u8; 12] = block[SIZE_RANGE].try_into().expect("fixed header range");
-        let size = parse_number(format, &size_bytes).ok_or_else(|| {
-            FrameError::at(position, FrameErrorInner::InvalidSize { found: size_bytes })
-        })?;
+        let size = NumericFormat::from(format)
+            .parse(&size_bytes)
+            .ok_or_else(|| {
+                FrameError::at(position, FrameErrorInner::InvalidSize { found: size_bytes })
+            })?;
 
         Ok(Self {
             format,
@@ -1774,7 +1862,7 @@ mod tests {
         }));
         assert!(matches!(
             last_error_inner(&frames),
-            FrameErrorInner::DeletedPaxMetadata { keyword: "size" }
+            FrameErrorInner::DeletedPaxRecord { keyword: "size" }
         ));
     }
 
@@ -1888,7 +1976,7 @@ mod tests {
 
         assert!(matches!(
             last_error_inner(&collect(bytes, BLOCK_SIZE)),
-            FrameErrorInner::DeletedPaxMetadata { keyword: "size" }
+            FrameErrorInner::DeletedPaxRecord { keyword: "size" }
         ));
     }
 
@@ -1903,7 +1991,7 @@ mod tests {
             assert!(
                 matches!(
                     last_error_inner(&collect(bytes, BLOCK_SIZE)),
-                    FrameErrorInner::DeletedPaxMetadata { keyword: "size" }
+                    FrameErrorInner::DeletedPaxRecord { keyword: "size" }
                 ),
                 "{typeflag:?}"
             );

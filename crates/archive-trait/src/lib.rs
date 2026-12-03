@@ -4,28 +4,36 @@
 //! [`ArchiveBuilder::builder`] to reuse high-level entry addition, recursive
 //! filesystem traversal, validation, and source streaming.
 //! Archive formats implement [`Archive`] by projecting their entries into
-//! [`Member`] values. The default [`Archive::extract_in`] implementation then
-//! applies common extraction policy and filesystem behavior.
+//! [`Member`] values.
 //!
 //! Extraction assumes unique access to the destination directory. Concurrent
 //! mutation of that directory is outside the threat model.
+#![cfg_attr(
+    feature = "fs",
+    doc = "",
+    doc = "The default [`Archive::extract_in`] implementation applies common",
+    doc = "extraction policy and filesystem behavior."
+)]
 
 pub mod builder;
 mod component_tree;
+#[cfg(feature = "fs")]
 pub mod extract;
 mod name;
 
+use std::marker::PhantomData;
+#[cfg(feature = "fs")]
 use std::{
     io,
-    marker::PhantomData,
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "fs")]
 use thiserror::Error;
 
-pub use builder::{
-    ArchiveBuilder, BuildError, Builder, EntryMetadata, FilePayload, TraversalError,
-};
+#[cfg(feature = "fs")]
+pub use builder::TraversalError;
+pub use builder::{ArchiveBuilder, BuildError, Builder, EntryMetadata, FilePayload};
 pub use name::{NameValidator, default_name_validator};
 
 /// Common metadata for one archive member.
@@ -70,7 +78,8 @@ pub enum Member<P, M = ()> {
         /// `payload` must yield exactly this many bytes before completing
         /// successfully. Format-level framing and compression are excluded.
         size: u64,
-        /// Whether the archived mode carries executable intent.
+        /// Whether the archive marks the file executable. For Unix modes,
+        /// this reflects the owner execute bit (`0o100`).
         executable: bool,
         /// The streaming member payload.
         payload: P,
@@ -122,7 +131,8 @@ impl<P, M> Member<P, M> {
         }
     }
 
-    fn lend_payload<'a>(self) -> Member<LentPayload<'a, P>, M> {
+    /// Transforms this member's payload, if it has one.
+    pub fn map_payload<Q>(self, map: impl FnOnce(P) -> Q) -> Member<Q, M> {
         match self {
             Self::File {
                 metadata,
@@ -133,7 +143,7 @@ impl<P, M> Member<P, M> {
                 metadata,
                 size,
                 executable,
-                payload: LentPayload::new(payload),
+                payload: map(payload),
             },
             Self::Directory { metadata } => Member::Directory { metadata },
             Self::SymbolicLink { metadata, target } => Member::SymbolicLink { metadata, target },
@@ -146,7 +156,7 @@ impl<P, M> Member<P, M> {
                 metadata,
                 target,
                 size,
-                payload: LentPayload::new(payload),
+                payload: map(payload),
             },
             Self::Special { metadata, kind } => Member::Special { metadata, kind },
         }
@@ -230,10 +240,15 @@ impl<A: Archive> Members<A> {
     /// The returned payload borrows this cursor, so the cursor cannot advance
     /// until that member is dropped or consumed. Format metadata may also
     /// borrow the cursor, including for members without a payload.
+    /// See [`Archive::next_member`] for behavior after an error or cancellation.
     pub async fn next<'a>(
         &'a mut self,
     ) -> Result<Option<Member<LentPayload<'a, A::Payload<'a>>, A::Metadata<'a>>>, A::Error> {
-        Ok(self.archive.next_member().await?.map(Member::lend_payload))
+        Ok(self
+            .archive
+            .next_member()
+            .await?
+            .map(|member| member.map_payload(LentPayload::new)))
     }
 }
 
@@ -261,16 +276,30 @@ pub trait Archive: Sized {
     /// [`Archive::members`] rather than call this hook directly: [`Members`]
     /// wraps each payload in [`LentPayload`] to enforce the lending cursor
     /// contract even when a concrete payload type does not retain its lifetime.
+    ///
+    /// Returns `Ok(None)` at the end of the archive. See the implementation's
+    /// documentation for whether reads can continue after a decoding error or
+    /// cancellation.
     async fn next_member<'a>(
         &'a mut self,
     ) -> Result<Option<Member<Self::Payload<'a>, Self::Metadata<'a>>>, Self::Error>;
 
     /// Consumes this archive and returns its lending member cursor.
+    ///
+    /// Member paths may repeat, and distinct paths may resolve to the same file
+    /// on disk. Callers that write members to disk themselves must decide how
+    /// to handle those collisions. Doing so is non-trivial.
+    #[cfg_attr(
+        feature = "fs",
+        doc = "Most users are **strongly** encouraged to use [`Self::extract_in`]."
+    )]
     fn members(self) -> Members<Self> {
         Members { archive: self }
     }
 
     /// Securely extracts this archive beneath `destination` under `policy`.
+    ///
+    /// This method requires the `fs` feature.
     ///
     /// `destination` is created if it does not already exist. Symbolic links
     /// are preserved by default on platforms that support native creation;
@@ -293,6 +322,7 @@ pub trait Archive: Sized {
     /// Extraction is streamwise: a late error can leave a partially extracted
     /// destination. Callers requiring all-or-nothing behavior should extract
     /// into a new temporary directory and atomically rename it afterward.
+    #[cfg(feature = "fs")]
     async fn extract_in<P: AsRef<Path>>(
         self,
         destination: P,
@@ -303,6 +333,7 @@ pub trait Archive: Sized {
 }
 
 /// A valid member feature rejected by the selected [`extract::ExtractPolicy`].
+#[cfg(feature = "fs")]
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum ExtractPolicyViolation {
     /// An effective member name or link target was rejected.
@@ -325,6 +356,7 @@ pub enum ExtractPolicyViolation {
 }
 
 /// An error produced while securely extracting an archive.
+#[cfg(feature = "fs")]
 #[derive(Debug, Error)]
 pub enum ExtractError<E> {
     /// Reading or decoding the underlying archive failed.
@@ -394,6 +426,7 @@ pub enum ExtractError<E> {
     },
 }
 
+#[cfg(feature = "fs")]
 impl<E> ExtractError<E> {
     fn policy_violation(position: u64, violation: ExtractPolicyViolation) -> Self {
         Self::PolicyViolation {

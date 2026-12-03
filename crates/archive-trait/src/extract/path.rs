@@ -18,6 +18,10 @@ pub(super) struct ExtractMember {
 pub(super) struct NormalizedPath(String);
 
 impl NormalizedPath {
+    pub(super) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }
@@ -224,9 +228,13 @@ pub(super) fn validate_symlink_target<E>(
     }
     Ok(ValidatedSymlinkTarget {
         resolved_target: resolved,
-        requires_directory: value.ends_with('/')
-            || matches!(value.rsplit('/').next(), Some("." | "..")),
+        requires_directory: has_directory_suffix(value),
     })
+}
+
+/// Checks whether the original path spelling requires a directory.
+pub(super) fn has_directory_suffix(value: &str) -> bool {
+    value.ends_with('/') || matches!(value.rsplit('/').next(), Some("." | ".."))
 }
 
 /// Applies platform-independent separator and absolute-path checks.

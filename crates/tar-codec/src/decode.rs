@@ -2,8 +2,12 @@
 //!
 //! The decoder applies format extensions to member paths and link targets.
 //! It does not normalize these values for extraction. Do not use them directly
-//! as file-system paths. [`ArchiveTrait::extract_in`] validates and normalizes
-//! them as specified by [`crate::extract::ExtractPolicy`].
+//! as file-system paths.
+#![cfg_attr(
+    feature = "fs",
+    doc = "[`ArchiveTrait::extract_in`] validates and normalizes them as",
+    doc = "specified by [`crate::extract::ExtractPolicy`]."
+)]
 
 use std::collections::HashSet;
 
@@ -12,7 +16,7 @@ use archive_trait::{
     SpecialKind,
 };
 use tar_framing::{
-    ArchiveFormat, FrameError, PaxKind, StreamPolicy, UstarKind,
+    FrameError, PaxExtension, PaxKind, StreamPolicy, UstarKind,
     logical::{MemberExtensions, MemberFrame, MemberPayload as FramingMemberPayload, TarReader},
 };
 use thiserror::Error;
@@ -20,21 +24,30 @@ use tokio::io::AsyncRead;
 
 pub use tar_framing::{
     DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE, DEFAULT_MAX_GNU_EXTENSION_SIZE,
-    DEFAULT_MAX_PAX_EXTENSION_SIZE, PaxKeyword, PaxRecord, PaxState, PaxValue,
+    DEFAULT_MAX_PAX_EXTENSION_SIZE, PaxKeyword, PaxRecord, PaxState, PaxValue, TrailingDataPolicy,
 };
 
 /// This type reads one structurally valid pax or GNU tar archive in one pass.
 ///
 /// Member paths and link targets are not normalized for extraction. A direct
 /// consumer must validate them before it uses them as file-system paths.
-/// [`ArchiveTrait::extract_in`] does this validation.
 ///
-/// Member iteration is fused. After reaching the end of the archive or
-/// returning a decoding error, every subsequent attempt returns end-of-archive.
+/// By default, member iteration validates final record padding and waits for
+/// EOF before reporting the end of the archive. See [`DecodePolicy::trailing_data_policy`].
+///
+/// After a member or payload read returns an error, subsequent reads return
+/// [`DecodeError::Poisoned`]. At the end of the archive, member iteration
+/// returns `Ok(None)`. Cancelled reads can be retried.
+#[cfg_attr(
+    feature = "fs",
+    doc = "",
+    doc = "[`ArchiveTrait::extract_in`] validates member paths and link targets",
+    doc = "during extraction."
+)]
 pub struct TarArchive<R> {
     reader: TarReader<R>,
     policy: DecodePolicy,
-    fused: bool,
+    poisoned: bool,
 }
 
 impl<R> TarArchive<R> {
@@ -43,7 +56,7 @@ impl<R> TarArchive<R> {
         Self {
             reader: TarReader::new(reader),
             policy: DecodePolicy::default(),
-            fused: false,
+            poisoned: false,
         }
     }
 
@@ -52,6 +65,7 @@ impl<R> TarArchive<R> {
     /// Call before reading any members.
     pub fn with_policy(mut self, policy: DecodePolicy) -> Self {
         let stream_policy = StreamPolicy::default()
+            .trailing_data_policy(policy.trailing_data_policy)
             .max_pax_extension_size(policy.pax_policy.max_extension_size)
             .max_global_pax_extensions_size(policy.pax_policy.max_global_extensions_size)
             .allow_pax_hardlink_linkdata(policy.pax_policy.allow_hardlink_linkdata)
@@ -59,6 +73,8 @@ impl<R> TarArchive<R> {
             .allow_header_uname_and_gname_without_terminator(
                 policy.allow_header_uname_and_gname_without_terminator,
             )
+            .allow_gnu_extensions_without_terminator(policy.allow_gnu_extensions_without_terminator)
+            .allow_pax_base256_uid_and_gid(policy.pax_policy.allow_base256_uid_and_gid)
             .max_gnu_extension_size(policy.max_gnu_extension_size);
         self.reader = self.reader.with_policy(stream_policy);
         self.policy = policy;
@@ -100,9 +116,11 @@ impl TarMetadata<'_> {
 /// See each configuration API for its default.
 #[derive(Clone, Debug)]
 pub struct DecodePolicy {
+    trailing_data_policy: TrailingDataPolicy,
     allow_gnu: bool,
     allow_all_nul_numeric_fields: bool,
     allow_header_uname_and_gname_without_terminator: bool,
+    allow_gnu_extensions_without_terminator: bool,
     max_gnu_extension_size: u64,
     pax_policy: PaxDecodePolicy,
 }
@@ -120,6 +138,8 @@ pub struct PaxDecodePolicy {
     allow_duplicate_pax_records: bool,
     allow_global_pax_member_metadata: bool,
     allow_hardlink_linkdata: bool,
+    allow_base256_uid_and_gid: bool,
+    cap_size_to_ustar: bool,
 }
 
 /// Controls which vendor-namespaced pax records may be ignored during decoding.
@@ -168,6 +188,8 @@ impl Default for PaxDecodePolicy {
             allow_duplicate_pax_records: false,
             allow_global_pax_member_metadata: false,
             allow_hardlink_linkdata: false,
+            allow_base256_uid_and_gid: false,
+            cap_size_to_ustar: false,
         }
     }
 }
@@ -175,9 +197,11 @@ impl Default for PaxDecodePolicy {
 impl Default for DecodePolicy {
     fn default() -> Self {
         Self {
+            trailing_data_policy: TrailingDataPolicy::default(),
             allow_gnu: true,
             allow_all_nul_numeric_fields: true,
             allow_header_uname_and_gname_without_terminator: false,
+            allow_gnu_extensions_without_terminator: false,
             max_gnu_extension_size: DEFAULT_MAX_GNU_EXTENSION_SIZE,
             pax_policy: PaxDecodePolicy::default(),
         }
@@ -185,6 +209,14 @@ impl Default for DecodePolicy {
 }
 
 impl DecodePolicy {
+    /// Configures which bytes may follow the two-block end-of-archive marker.
+    ///
+    /// The default is [`TrailingDataPolicy::BlockingFactor`] with a factor of 20.
+    pub fn trailing_data_policy(mut self, policy: TrailingDataPolicy) -> Self {
+        self.trailing_data_policy = policy;
+        self
+    }
+
     /// Configures whether archives in the GNU framing family may be decoded.
     ///
     /// GNU tar archives are **allowed by default**.
@@ -218,6 +250,15 @@ impl DecodePolicy {
         self
     }
 
+    /// Configures whether GNU long-name and long-link payloads may omit their NUL terminators.
+    ///
+    /// This compatibility option is **disabled by default**. Enabling it
+    /// accepts the whole payload as the value when it contains no NUL byte.
+    pub fn allow_gnu_extensions_without_terminator(mut self, allow: bool) -> Self {
+        self.allow_gnu_extensions_without_terminator = allow;
+        self
+    }
+
     /// Configures the maximum payload size accepted for one GNU metadata extension.
     ///
     /// The limit applies independently to long-name and long-link extensions.
@@ -236,55 +277,41 @@ impl DecodePolicy {
         self
     }
 
-    fn check_format(&self, position: u64, format: ArchiveFormat) -> Result<(), DecodeError> {
-        if format == ArchiveFormat::Gnu && !self.allow_gnu {
-            return Err(DecodeError::policy_violation(
-                position,
-                DecodePolicyViolation::GnuArchive,
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_global_pax(&self, position: u64, records: &[PaxRecord]) -> Result<(), DecodeError> {
-        self.pax_policy.check_global_pax_extension(position)?;
-        self.pax_policy
-            .check_pax_records(position, PaxKind::Global, records)
-    }
-
     fn check_member<R>(&self, frame: &MemberFrame<'_, R>) -> Result<(), DecodeError> {
-        if let MemberExtensions::Pax(state) = &frame.extensions {
-            for extension in state
-                .extensions()
-                .filter(|extension| extension.kind == PaxKind::Global)
-            {
-                self.check_global_pax(extension.position, extension.records())?;
+        match &frame.extensions {
+            MemberExtensions::Pax(state) => {
+                for extension in state.extensions() {
+                    self.pax_policy.check_extension(extension)?;
+                }
             }
-        }
-        let format_position = match &frame.extensions {
-            MemberExtensions::Pax(_) => frame.header.position,
             MemberExtensions::Gnu {
                 long_name,
                 long_link,
-            } => long_name
-                .iter()
-                .chain(long_link.iter())
-                .map(|header| header.position)
-                .min()
-                .unwrap_or(frame.header.position),
-        };
-        self.check_format(format_position, frame.header.format)?;
-        if let MemberExtensions::Pax(state) = &frame.extensions {
-            for extension in state
-                .extensions()
-                .filter(|extension| extension.kind == PaxKind::Local)
-            {
-                self.pax_policy.check_pax_records(
-                    extension.position,
-                    PaxKind::Local,
-                    extension.records(),
-                )?;
+            } if !self.allow_gnu => {
+                let position = long_name
+                    .iter()
+                    .chain(long_link)
+                    .map(|extension| extension.position)
+                    .min()
+                    .unwrap_or(frame.header.position);
+                return Err(DecodeError::policy_violation(
+                    position,
+                    DecodePolicyViolation::GnuArchive,
+                ));
             }
+            MemberExtensions::Gnu { .. } => {}
+        }
+
+        let declared_size = frame.header.declared_size;
+        let effective_size = frame.header.effective_size;
+        if self.pax_policy.cap_size_to_ustar && declared_size != effective_size {
+            return Err(DecodeError::policy_violation(
+                frame.header.position,
+                DecodePolicyViolation::PaxSizeMismatch {
+                    declared_size,
+                    effective_size,
+                },
+            ));
         }
         Ok(())
     }
@@ -395,29 +422,50 @@ impl PaxDecodePolicy {
     /// This is **disabled by default** because readers disagree on whether the
     /// block after a hard link contains file data or the next member header.
     /// When enabled, the effective pax size determines the payload length.
-    /// If [hard-link extraction](crate::extract::LinkPolicy::allow_hard_links)
-    /// is also enabled, a nonempty payload replaces the target file's contents.
+    /// If hard-link extraction is also enabled, a nonempty payload replaces the
+    /// target file's contents.
+    #[cfg_attr(
+        feature = "fs",
+        doc = "See [`crate::extract::LinkPolicy::allow_hard_links`]."
+    )]
     pub fn allow_hardlink_linkdata(mut self, allow: bool) -> Self {
         self.allow_hardlink_linkdata = allow;
         self
     }
 
-    fn check_global_pax_extension(&self, position: u64) -> Result<(), DecodeError> {
-        if !self.allow_global_pax_extensions {
+    /// Configures whether ustar header `uid` and `gid` fields may use GNU base-256 encoding.
+    ///
+    /// This compatibility option is **disabled by default**. Every other ustar
+    /// header numeric field must still be octal.
+    pub fn allow_base256_uid_and_gid(mut self, allow: bool) -> Self {
+        self.allow_base256_uid_and_gid = allow;
+        self
+    }
+
+    /// Configures whether the effective pax `size` must match the ustar header's `size` field.
+    ///
+    /// When enabled, a larger or smaller pax size results in
+    /// [`DecodePolicyViolation::PaxSizeMismatch`], even if the header size is
+    /// zero. Readers that use the header size, such as the `tar` crate before
+    /// 0.4.45, can otherwise disagree on where the next member begins.
+    ///
+    /// This check is **disabled by default**. Pax permits the record to override
+    /// the header field, and writers rely on this for members of 8 GiB or more.
+    pub fn cap_size_to_ustar(mut self, cap: bool) -> Self {
+        self.cap_size_to_ustar = cap;
+        self
+    }
+
+    fn check_extension(&self, extension: &PaxExtension) -> Result<(), DecodeError> {
+        let position = extension.position;
+        if extension.kind == PaxKind::Global && !self.allow_global_pax_extensions {
             return Err(DecodeError::policy_violation(
                 position,
                 DecodePolicyViolation::GlobalPaxExtension,
             ));
         }
-        Ok(())
-    }
 
-    fn check_pax_records(
-        &self,
-        position: u64,
-        kind: PaxKind,
-        records: &[PaxRecord],
-    ) -> Result<(), DecodeError> {
+        let records = extension.records();
         for record in records {
             if let PaxRecord::Vendor {
                 vendor,
@@ -457,7 +505,7 @@ impl PaxDecodePolicy {
             }
         }
 
-        if kind == PaxKind::Global && !self.allow_global_pax_member_metadata {
+        if extension.kind == PaxKind::Global && !self.allow_global_pax_member_metadata {
             for record in records {
                 let keyword = match record.keyword() {
                     PaxKeyword::Path => Some("path"),
@@ -530,6 +578,14 @@ pub enum DecodePolicyViolation {
         /// The restricted global record keyword.
         keyword: &'static str,
     },
+    /// A POSIX pax `size` record differs from the member header's `size` field.
+    #[error("pax size {effective_size} does not match header size {declared_size}")]
+    PaxSizeMismatch {
+        /// The size encoded in the member header field.
+        declared_size: u64,
+        /// The size supplied by the pax `size` record.
+        effective_size: u64,
+    },
 }
 
 /// An error produced while decoding tar members.
@@ -554,6 +610,9 @@ pub enum DecodeError {
         /// The selected policy rule that rejected the feature.
         violation: DecodePolicyViolation,
     },
+    /// An earlier decoding operation failed.
+    #[error("tar reader is poisoned after a decoding error")]
+    Poisoned,
 }
 
 impl DecodeError {
@@ -568,6 +627,7 @@ impl DecodeError {
 /// A tar member payload adapted to [`MemberPayloadTrait`].
 pub struct TarMemberPayload<'a, R> {
     payload: FramingMemberPayload<'a, R>,
+    poisoned: &'a mut bool,
 }
 
 impl<R: AsyncRead + Unpin> MemberPayloadTrait for TarMemberPayload<'_, R> {
@@ -578,14 +638,25 @@ impl<R: AsyncRead + Unpin> MemberPayloadTrait for TarMemberPayload<'_, R> {
         buffer: &mut Vec<u8>,
         target_len: usize,
     ) -> Result<bool, Self::Error> {
+        if *self.poisoned {
+            return Err(DecodeError::Poisoned);
+        }
         self.payload
             .next_chunk(buffer, target_len)
             .await
+            .inspect_err(|_| *self.poisoned = true)
             .map_err(Into::into)
     }
 
     async fn skip(self) -> Result<(), Self::Error> {
-        self.payload.skip().await.map_err(Into::into)
+        if *self.poisoned {
+            return Err(DecodeError::Poisoned);
+        }
+        self.payload
+            .skip()
+            .await
+            .inspect_err(|_| *self.poisoned = true)
+            .map_err(Into::into)
     }
 }
 
@@ -603,37 +674,39 @@ impl<R: AsyncRead + Unpin> ArchiveTrait for TarArchive<R> {
     async fn next_member<'a>(
         &'a mut self,
     ) -> Result<Option<Member<Self::Payload<'a>, Self::Metadata<'a>>>, Self::Error> {
-        if self.fused {
-            return Ok(None);
+        let poisoned = &mut self.poisoned;
+        if *poisoned {
+            return Err(DecodeError::Poisoned);
         }
 
-        let result = match self.reader.next_frame().await {
+        let member = match self.reader.next_frame().await {
             Ok(Some(frame)) => decode_member(frame, &self.policy).map(Some),
             Ok(None) => Ok(None),
             Err(error) => Err(error.into()),
-        };
-        self.fused = !matches!(result, Ok(Some(_)));
-        result
+        }
+        .inspect_err(|_| *poisoned = true)?;
+        Ok(member
+            .map(|member| member.map_payload(|payload| TarMemberPayload { payload, poisoned })))
     }
 }
 
 fn decode_member<'a, R>(
     frame: MemberFrame<'a, R>,
     policy: &DecodePolicy,
-) -> Result<Member<TarMemberPayload<'a, R>, TarMetadata<'a>>, DecodeError> {
+) -> Result<Member<FramingMemberPayload<'a, R>, TarMetadata<'a>>, DecodeError> {
     policy.check_member(&frame)?;
     let position = frame.header.position;
     let kind = frame.header.kind;
     let size = frame.header.effective_size;
-    let executable = frame.header.mode.unwrap_or_default() & 0o111 != 0;
-    let path = std::str::from_utf8(frame.effective_path()?.as_ref())
+    let executable = frame.header.mode.unwrap_or_default() & 0o100 != 0;
+    let path = std::str::from_utf8(frame.effective_path()?)
         .map(str::to_owned)
         .map_err(|_| DecodeError::InvalidUtf8 {
             position,
             field: "path",
         })?;
     let target = if matches!(kind, UstarKind::HardLink | UstarKind::SymbolicLink) {
-        std::str::from_utf8(frame.effective_link_path()?.as_ref())
+        std::str::from_utf8(frame.effective_link_path()?)
             .map(str::to_owned)
             .map_err(|_| DecodeError::InvalidUtf8 {
                 position,
@@ -660,9 +733,7 @@ fn decode_member<'a, R>(
             metadata,
             size,
             executable,
-            payload: TarMemberPayload {
-                payload: frame.payload,
-            },
+            payload: frame.payload,
         },
         UstarKind::Directory => Member::Directory { metadata },
         UstarKind::SymbolicLink => Member::SymbolicLink { metadata, target },
@@ -670,9 +741,7 @@ fn decode_member<'a, R>(
             metadata,
             target,
             size,
-            payload: TarMemberPayload {
-                payload: frame.payload,
-            },
+            payload: frame.payload,
         },
         UstarKind::CharacterDevice => Member::Special {
             metadata,
