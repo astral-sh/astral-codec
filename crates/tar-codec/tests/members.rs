@@ -136,38 +136,31 @@ async fn projects_every_member_kind_and_streams_payloads() -> TestResult {
         .ustar("block", b'4', b"", "", 0o644)
         .ustar("fifo", b'6', b"", "", 0o644);
     let bytes = archive.finish();
-    let mut members = TarArchive::new(bytes.as_slice()).members();
+    let mut members = TarArchive::new(bytes.as_slice())
+        .with_policy(DecodePolicy::default().allow_contiguous_files(true))
+        .members();
 
-    let Some(Member::File {
-        metadata,
-        size,
-        executable,
-        payload,
-    }) = members.next().await?
-    else {
-        return Err(io::Error::other("expected regular file member").into());
-    };
-    assert_eq!(metadata.path, "file");
-    assert_eq!(metadata.position, 0);
-    assert_eq!(size, 8);
-    assert!(executable);
-    assert_eq!(read_payload(payload).await?, b"contents");
-
-    for path in ["group", "other"] {
-        assert!(matches!(
-            members.next().await?,
-            Some(Member::File { metadata, executable: false, .. }) if metadata.path == path
-        ));
+    for (path, position, expected_executable, contents) in [
+        ("file", 0, true, b"contents".as_slice()),
+        ("group", 1024, false, b""),
+        ("other", 1536, false, b""),
+        ("contiguous", 2048, false, b"contiguous"),
+    ] {
+        let Some(Member::File {
+            metadata,
+            size,
+            executable,
+            payload,
+        }) = members.next().await?
+        else {
+            return Err(io::Error::other("expected file member").into());
+        };
+        assert_eq!(metadata.path, path);
+        assert_eq!(metadata.position, position);
+        assert_eq!(size, contents.len() as u64);
+        assert_eq!(executable, expected_executable);
+        assert_eq!(read_payload(payload).await?, contents);
     }
-
-    let Some(Member::File {
-        metadata, payload, ..
-    }) = members.next().await?
-    else {
-        return Err(io::Error::other("expected contiguous file member").into());
-    };
-    assert_eq!(metadata.path, "contiguous");
-    assert_eq!(read_payload(payload).await?, b"contiguous");
 
     assert!(matches!(
         members.next().await?,
@@ -210,6 +203,26 @@ async fn projects_every_member_kind_and_streams_payloads() -> TestResult {
     }
     assert!(members.next().await?.is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn rejects_contiguous_files_by_default() {
+    let ustar = single_pax_member("file", b'7', b"", "", 0o644);
+    let mut pax = ArchiveBuilder::new();
+    pax.pax(b'x', &pax_record(PaxKeyword::Path, "renamed"))
+        .ustar("file", b'7', b"contents", "", 0o644);
+    let mut gnu = ArchiveBuilder::new();
+    gnu.gnu("file", b'7', b"contents", "", 0o644);
+
+    for (bytes, expected_position) in [(ustar, 0), (pax.finish(), 1024), (gnu.finish(), 0)] {
+        assert!(matches!(
+            TarArchive::new(bytes.as_slice()).members().next().await,
+            Err(DecodeError::PolicyViolation {
+                position,
+                violation: DecodePolicyViolation::ContiguousFile,
+            }) if position == expected_position
+        ));
+    }
 }
 
 #[tokio::test]
