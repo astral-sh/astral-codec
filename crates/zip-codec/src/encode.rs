@@ -108,6 +108,7 @@ impl EncodeLimits {
 pub struct ZipEncoder<W> {
     writer: W,
     method: CompressionMethod,
+    deflate_level: Compression,
     budget: Budget,
     position: u64,
     count: usize,
@@ -122,6 +123,7 @@ impl<W> ZipEncoder<W> {
         Self {
             writer,
             method: CompressionMethod::default(),
+            deflate_level: Compression::default(),
             budget: Budget::new(EncodeLimits::default().budget_limits()),
             position: 0,
             count: 0,
@@ -137,6 +139,16 @@ impl<W> ZipEncoder<W> {
     pub fn with_compression(mut self, method: CompressionMethod) -> Self {
         self.method = method;
         self
+    }
+
+    /// Sets the DEFLATE level (0–9, default 6). Level 0 writes uncompressed
+    /// DEFLATE blocks. Stored members are unaffected.
+    pub fn with_deflate_level(mut self, level: u32) -> Result<Self, InvalidDeflateLevel> {
+        if level > 9 {
+            return Err(InvalidDeflateLevel(level));
+        }
+        self.deflate_level = Compression::new(level);
+        Ok(self)
     }
 
     /// Sets entry-count, metadata, per-member input, and total input limits.
@@ -263,7 +275,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         let mut crc = Crc::new();
         let mut compressor = match header.method() {
             CompressionMethod::Stored => None,
-            CompressionMethod::Deflate => Some(Compress::new(Compression::default(), false)),
+            CompressionMethod::Deflate => Some(Compress::new(self.deflate_level, false)),
             _ => return Err(EncodeError::Compression.into()),
         };
         let mut buffer = mem::take(&mut self.buffer);
@@ -454,6 +466,11 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
 fn check_end_metadata(mut budget: Budget) -> Result<(), BudgetError> {
     budget.charge_metadata(size::ZIP64_END as u64)
 }
+
+/// A DEFLATE compression level outside the range 0 through 9.
+#[derive(Debug, Error)]
+#[error("invalid DEFLATE level {0} (expected 0 through 9)")]
+pub struct InvalidDeflateLevel(u32);
 
 /// A failure while encoding ZIP records or payloads.
 #[derive(Debug, Error)]

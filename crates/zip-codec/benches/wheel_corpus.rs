@@ -333,6 +333,15 @@ fn encode_file_backed(bencher: Bencher, case: &Case) {
 }
 
 #[divan::bench(args = encoding_cases(), sample_size = 1, sample_count = 30)]
+fn encode_file_backed_level_5(bencher: Bencher, case: &Case) {
+    bench_encoding(bencher, case, |file| {
+        ZipEncoder::new(file)
+            .with_deflate_level(5)
+            .expect("valid DEFLATE level")
+    });
+}
+
+#[divan::bench(args = encoding_cases(), sample_size = 1, sample_count = 30)]
 fn encode_file_backed_buffered(bencher: Bencher, case: &Case) {
     bench_encoding(bencher, case, |file| {
         ZipEncoder::new(BufWriter::with_capacity(64 * 1024, file))
