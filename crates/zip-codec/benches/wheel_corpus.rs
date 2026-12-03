@@ -13,7 +13,11 @@ use divan::{
     counter::{BytesCount, ItemsCount},
 };
 use tempfile::tempdir;
-use tokio::{fs::File, runtime::Runtime};
+use tokio::{
+    fs::File,
+    io::{AsyncSeek, AsyncWrite, BufWriter},
+    runtime::Runtime,
+};
 use zip::{CompressionMethod, ZipArchive as SyncZipArchive};
 use zip_codec::{Archive, ArchiveBuilder, Member, ZipArchive, ZipEncoder, extract::ExtractPolicy};
 
@@ -325,6 +329,21 @@ fn bench_extraction(bencher: Bencher, fixture: &Fixture, extract: impl Fn(&Path)
 
 #[divan::bench(args = encoding_cases(), sample_size = 1, sample_count = 30)]
 fn encode_file_backed(bencher: Bencher, case: &Case) {
+    bench_encoding(bencher, case, ZipEncoder::new);
+}
+
+#[divan::bench(args = encoding_cases(), sample_size = 1, sample_count = 30)]
+fn encode_file_backed_buffered(bencher: Bencher, case: &Case) {
+    bench_encoding(bencher, case, |file| {
+        ZipEncoder::new(BufWriter::with_capacity(64 * 1024, file))
+    });
+}
+
+fn bench_encoding<W: AsyncWrite + AsyncSeek + Unpin>(
+    bencher: Bencher,
+    case: &Case,
+    encoder: impl Fn(File) -> ZipEncoder<W>,
+) {
     let runtime = runtime();
     let fixture = Fixture::load(case);
     let source = tempdir().expect("temporary wheel source directory");
@@ -338,7 +357,7 @@ fn encode_file_backed(bencher: Bencher, case: &Case) {
     let encode = |path: &Path| {
         runtime.block_on(async {
             let file = File::create(path).await.expect("create wheel");
-            let mut builder = ZipEncoder::new(file).builder();
+            let mut builder = encoder(file).builder();
             for root in &roots {
                 builder
                     .add_directory_all(root)
