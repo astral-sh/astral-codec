@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
     error::Error,
+    fs,
     future::{Future, poll_fn},
     io::{self, Cursor, SeekFrom},
     pin::Pin,
@@ -371,6 +372,39 @@ async fn output_and_short_source_errors_poison_builders() -> TestResult {
         Err(BuildError::Encoder(_))
     ));
 
+    let source = tempfile::tempdir()?;
+    let package = source.path().join("package");
+    fs::create_dir(&package)?;
+    fs::write(package.join("a"), b"a")?;
+    fs::write(package.join("b"), b"b")?;
+    fs::write(package.join("c"), b"c")?;
+    let limits = EncodeLimits {
+        entries: 3,
+        ..EncodeLimits::default()
+    };
+    // Queued members count towards the limit even before they are written.
+    let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
+        .with_parallelism(3)
+        .with_limits(limits)
+        .builder();
+    assert!(matches!(
+        builder.add_directory_all(&package).await,
+        Err(BuildError::Encoder(EncodeError::Limit(
+            LimitExceeded::EntryCount(3)
+        )))
+    ));
+
+    // A write error on 'b' takes precedence over the entry limit on 'c'.
+    let mut builder = ZipEncoder::new(FailingWriter::new(Fault::WriteAfter(150)))
+        .with_parallelism(3)
+        .with_limits(limits)
+        .builder();
+    assert!(matches!(
+        builder.add_directory_all(&package).await,
+        Err(BuildError::Encoder(EncodeError::Io(_)))
+    ));
+    assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
+
     Ok(())
 }
 
@@ -405,11 +439,38 @@ async fn cancellation_after_output_starts_poisoning_the_builder() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn parallel_recursive_build_matches_serial_output() -> TestResult {
+    let source = tempfile::tempdir()?;
+    fs::write(source.path().join("a.bin"), source_bytes(131_089))?;
+    fs::write(source.path().join("b.rs"), include_bytes!("encode.rs"))?;
+    fs::write(source.path().join("c.txt"), b"small")?;
+    fs::write(source.path().join("empty"), b"")?;
+    fs::write(source.path().join("large"), vec![0; 2 * 1024 * 1024 + 3])?;
+    fs::write(source.path().join("tail"), b"after streamed file")?;
+    let encode = async |level, parallelism| -> Result<_, Box<dyn Error>> {
+        let mut output = Cursor::new(Vec::new());
+        let mut builder = ZipEncoder::new(&mut output)
+            .with_deflate_level(level)?
+            .with_parallelism(parallelism)
+            .builder();
+        builder.add_directory_all(source.path()).await?;
+        builder.finish().await?;
+        Ok(output.into_inner())
+    };
+    // At level 0, block boundaries also depend on the output buffer size.
+    for level in [0, 5, 6] {
+        let serial = encode(level, 1).await?;
+        assert!(encode(level, 2).await? == serial, "level {level}");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn recursive_build_preserves_symlink_payloads() -> TestResult {
     let source = tempfile::tempdir()?;
-    std::fs::write(source.path().join("target"), b"payload")?;
+    fs::write(source.path().join("target"), b"payload")?;
     std::os::unix::fs::symlink("target", source.path().join("link"))?;
 
     let mut builder = ZipEncoder::new(File::from_std(tempfile::tempfile()?))
