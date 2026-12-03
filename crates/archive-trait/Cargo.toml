@@ -11,7 +11,7 @@ license = { workspace = true }
 
 [features]
 default = ["fs"]
-fs = ["dep:cap-std", "dep:walkdir", "dep:windows-sys", "tokio/fs", "tokio/rt", "tokio/sync"]
+fs = ["dep:cap-std", "dep:walkdir", "dep:windows-sys", "tokio/fs", "tokio/macros", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 cap-std = { workspace = true, optional = true }
