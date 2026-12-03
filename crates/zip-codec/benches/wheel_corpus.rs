@@ -14,10 +14,10 @@ use divan::{
 };
 use tempfile::tempdir;
 use tokio::{fs::File, runtime::Runtime};
-use zip::ZipArchive as SyncZipArchive;
-use zip_codec::{Archive, Member, ZipArchive, extract::ExtractPolicy};
+use zip::{CompressionMethod, ZipArchive as SyncZipArchive};
+use zip_codec::{Archive, ArchiveBuilder, Member, ZipArchive, ZipEncoder, extract::ExtractPolicy};
 
-use wheels::{Case, Fixture, Implementation, cases, runtime};
+use wheels::{Case, Fixture, Implementation, cases, encoding_cases, runtime};
 
 fn read_index(
     fixture: &Fixture,
@@ -321,6 +321,72 @@ fn bench_extraction(bencher: Bencher, fixture: &Fixture, extract: impl Fn(&Path)
         .bench_local_refs(|temp| {
             extract(&temp.path().join("out"));
         });
+}
+
+#[divan::bench(args = encoding_cases(), sample_size = 1, sample_count = 30)]
+fn encode_file_backed(bencher: Bencher, case: &Case) {
+    let runtime = runtime();
+    let fixture = Fixture::load(case);
+    let source = tempdir().expect("temporary wheel source directory");
+    extract_wheel(&fixture, case.implementation, source.path(), &runtime);
+    // Add the package and dist-info separately to preserve wheel-relative paths.
+    let mut roots: Vec<_> = fs::read_dir(source.path())
+        .expect("wheel source directory")
+        .map(|entry| entry.expect("wheel root").path())
+        .collect();
+    roots.sort();
+    let encode = |path: &Path| {
+        runtime.block_on(async {
+            let file = File::create(path).await.expect("create wheel");
+            let mut builder = ZipEncoder::new(file).builder();
+            for root in &roots {
+                builder
+                    .add_directory_all(root)
+                    .await
+                    .expect("encode wheel tree");
+            }
+            builder.finish().await.expect("finish wheel");
+        });
+    };
+
+    // Recursive traversal also emits directory entries. Check every file by name.
+    let check = tempdir().expect("temporary verification directory");
+    let path = check.path().join("out.whl");
+    encode(&path);
+    let mut archive = SyncZipArchive::new(fs::File::open(path).expect("open encoded wheel"))
+        .expect("read encoded wheel");
+    assert_eq!(
+        archive
+            .file_names()
+            .map(|name| name.expect("encoded wheel path"))
+            .filter(|name| !name.ends_with('/'))
+            .count(),
+        fixture
+            .entries
+            .iter()
+            .filter(|entry| !entry.directory)
+            .count()
+    );
+    let mut data = Vec::new();
+    for entry in fixture.entries.iter().filter(|entry| !entry.directory) {
+        let mut file = archive.by_name(&entry.path).expect("encoded wheel file");
+        if entry.size > 0 {
+            assert_eq!(file.compression(), CompressionMethod::Deflated);
+        }
+        data.clear();
+        file.read_to_end(&mut data)
+            .expect("read encoded wheel file");
+        assert_eq!(data.len() as u64, entry.size, "{}", entry.path);
+        assert_eq!(crc32fast::hash(&data), entry.crc, "{}", entry.path);
+    }
+    drop(archive);
+    drop(check);
+
+    bencher
+        .counter(ItemsCount::new(fixture.entries.len()))
+        .counter(BytesCount::new(fixture.payload_bytes))
+        .with_inputs(|| tempdir().expect("temporary wheel output directory"))
+        .bench_local_refs(|temp| encode(&temp.path().join("out.whl")));
 }
 
 fn main() {
