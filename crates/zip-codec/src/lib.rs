@@ -25,7 +25,7 @@ pub use decode::{
     CommentPolicy, CommentRule, DecodeError, DecodePolicy, ExtraFieldPolicy, ExtraHeaderId,
     ExtraHeaderIdSet, IndexPolicyViolation, Limits, ZipArchive, ZipMemberPayload,
 };
-pub use encode::{EncodeError, EncodeLimits, ZipEncoder, ZipFileOptions};
+pub use encode::{EncodeError, EncodeLimits, InvalidDeflateLevel, ZipEncoder, ZipFileOptions};
 pub use zip_framing::{
     CentralDirectoryEntry, CompressionMethod, DeviceNumbers, Entry, EntryKind, HostSystem,
     IndexedEntry, LimitExceeded,
