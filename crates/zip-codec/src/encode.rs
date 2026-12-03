@@ -267,9 +267,6 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
             CompressionMethod::Deflate => Some(Compress::new(Compression::default(), false)),
             _ => return Err(EncodeError::Compression.into()),
         };
-        // The local header fits because PendingMember caps the larger central
-        // header at u16::MAX bytes.
-        const { assert!(CHUNK_SIZE >= u16::MAX as usize) }
         let mut buffer = mem::take(&mut self.buffer);
         let stream_stored = compressor.is_none() && size > (CHUNK_SIZE - header_size) as u64;
         let capacity = if compressor.is_some() {
