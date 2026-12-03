@@ -89,6 +89,7 @@ impl<R> TarArchive<R> {
 pub struct DecodePolicy {
     trailing_data_policy: TrailingDataPolicy,
     allow_gnu: bool,
+    allow_contiguous_files: bool,
     allow_all_nul_numeric_fields: bool,
     allow_header_uname_and_gname_without_terminator: bool,
     allow_gnu_extensions_without_terminator: bool,
@@ -170,6 +171,7 @@ impl Default for DecodePolicy {
         Self {
             trailing_data_policy: TrailingDataPolicy::default(),
             allow_gnu: true,
+            allow_contiguous_files: false,
             allow_all_nul_numeric_fields: true,
             allow_header_uname_and_gname_without_terminator: false,
             allow_gnu_extensions_without_terminator: false,
@@ -196,6 +198,14 @@ impl DecodePolicy {
     /// disable this setting.
     pub fn allow_gnu(mut self, allow: bool) -> Self {
         self.allow_gnu = allow;
+        self
+    }
+
+    /// Configures whether contiguous files (typeflag `7`) are decoded as [`Member::File`].
+    ///
+    /// Contiguous files are **rejected by default** in both pax/ustar and GNU archives.
+    pub fn allow_contiguous_files(mut self, allow: bool) -> Self {
+        self.allow_contiguous_files = allow;
         self
     }
 
@@ -282,6 +292,13 @@ impl DecodePolicy {
                     declared_size,
                     effective_size,
                 },
+            ));
+        }
+
+        if frame.header.kind == UstarKind::Contiguous && !self.allow_contiguous_files {
+            return Err(DecodeError::policy_violation(
+                frame.header.position,
+                DecodePolicyViolation::ContiguousFile,
             ));
         }
         Ok(())
@@ -518,6 +535,9 @@ pub enum DecodePolicyViolation {
     /// A GNU-family frame appeared when only POSIX-pax decoding is allowed.
     #[error("GNU archives are not allowed")]
     GnuArchive,
+    /// A member header specifies a contiguous file (typeflag `7`).
+    #[error("contiguous files (typeflag '7') are not allowed")]
+    ContiguousFile,
     /// A global POSIX pax extended header appeared when it is forbidden.
     #[error("global pax extended headers are not allowed")]
     GlobalPaxExtension,

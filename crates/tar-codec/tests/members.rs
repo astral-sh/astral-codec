@@ -136,7 +136,9 @@ async fn projects_every_member_kind_and_streams_payloads() -> TestResult {
         .ustar("block", b'4', b"", "", 0o644)
         .ustar("fifo", b'6', b"", "", 0o644);
     let bytes = archive.finish();
-    let mut members = TarArchive::new(bytes.as_slice()).members();
+    let mut members = TarArchive::new(bytes.as_slice())
+        .with_policy(DecodePolicy::default().allow_contiguous_files(true))
+        .members();
 
     let Some(Member::File {
         metadata,
@@ -210,6 +212,28 @@ async fn projects_every_member_kind_and_streams_payloads() -> TestResult {
     }
     assert!(members.next().await?.is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn rejects_contiguous_files_by_default() {
+    let mut ustar = ArchiveBuilder::new();
+    ustar.ustar("file", b'7', b"", "", 0o644);
+    let mut pax = ArchiveBuilder::new();
+    pax.pax(b'x', &pax_record(PaxKeyword::Path, "renamed"))
+        .ustar("file", b'7', b"contents", "", 0o644);
+    let mut gnu = ArchiveBuilder::new();
+    gnu.gnu("file", b'7', b"contents", "", 0o644);
+
+    for (archive, expected_position) in [(ustar, 0), (pax, 1024), (gnu, 0)] {
+        let bytes = archive.finish();
+        assert!(matches!(
+            TarArchive::new(bytes.as_slice()).members().next().await,
+            Err(DecodeError::PolicyViolation {
+                position,
+                violation: DecodePolicyViolation::ContiguousFile,
+            }) if position == expected_position
+        ));
+    }
 }
 
 #[tokio::test]
