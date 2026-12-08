@@ -52,7 +52,7 @@ jobs:
 
     steps:
       - if: runner.os == 'macOS'
-        uses: astral-sh/github-actions/demudhra@8c3cdbd26db5b9ed8c75193802db22040888af8c # 2026.11.19.1
+        uses: astral-sh/github-actions/demudhra@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
