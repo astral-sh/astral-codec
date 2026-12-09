@@ -32,9 +32,6 @@ a local header, so files opened in append mode are unsupported.
 The builder also supports `add_directory` and `add_directory_all` through
 [archive-trait](../archive-trait).
 
-To batch writes across members, wrap the file in a `tokio::io::BufWriter`.
-Write errors may then surface during `finish`.
-
 ## Extraction
 
 ```rust
