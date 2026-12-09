@@ -285,7 +285,7 @@ impl Integrity {
     }
 }
 
-fn update_crc(crc: &mut Crc, bytes: &[u8]) {
+pub(crate) fn update_crc(crc: &mut Crc, bytes: &[u8]) {
     #[cfg(target_arch = "aarch64")]
     if (4096..19200).contains(&bytes.len()) && is_aarch64_feature_detected!("crc") {
         // The backend interleaves hardware CRC chains only above 19,200 bytes.

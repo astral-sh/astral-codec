@@ -17,8 +17,7 @@ use std::{
 use archive_trait::{
     ArchiveBuilder, BuildError, EntryMetadata, FilePayload, builder::BuildFailure,
 };
-use crc32fast::Hasher;
-use flate2::{Compress, Compression, FlushCompress, Status};
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use thiserror::Error;
 use tokio::io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zip_framing::{
@@ -27,7 +26,7 @@ use zip_framing::{
     write::{EntryKind, PendingMember, end_records},
 };
 
-use crate::payload::CHUNK_SIZE;
+use crate::payload::{CHUNK_SIZE, update_crc};
 
 /// Options for one regular ZIP file.
 ///
@@ -261,7 +260,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         let size = payload.size();
         let offset = self.position;
         let header_size = header.local_header_size();
-        let mut crc = Hasher::new();
+        let mut crc = Crc::new();
         let mut compressor = match header.method() {
             CompressionMethod::Stored => None,
             CompressionMethod::Deflate => Some(Compress::new(Compression::default(), false)),
@@ -290,7 +289,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
 
         while let Some(chunk) = payload.next_chunk().await? {
             for chunk in chunk.chunks(CHUNK_SIZE) {
-                crc.update(chunk);
+                update_crc(&mut crc, chunk);
                 if let Some(compressor) = &mut compressor {
                     self.compress_chunk(compressor, chunk, false, &mut output)
                         .await?;
@@ -318,7 +317,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
             self.position - offset - header_size as u64
         };
         let member = header
-            .finish(crc.finalize(), compressed_size, size, offset)
+            .finish(crc.sum(), compressed_size, size, offset)
             .map_err(EncodeError::Framing)?;
 
         if buffered {
