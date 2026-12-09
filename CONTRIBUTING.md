@@ -72,7 +72,7 @@ cargo bench -p tar-framing --bench framing --locked
 The `tar-codec` comparison target measures recursive directory encoding and
 USTAR extraction across `tar-codec`, `tar`, and `astral-tokio-tar`.
 
-The ZIP CodSpeed targets use in-memory ZIP64 archives:
+The ZIP simulation benchmarks use in-memory ZIP64 archives:
 
 - `zip-framing --bench framing`: header serialization, directory indexing, and
   uncached local-record validation.
@@ -89,7 +89,7 @@ cargo test -p zip-codec --bench codec --locked -- --test
 
 ### ZIP wheel corpus
 
-Run the local ZIP comparisons (index, decode, extract) with:
+Fetch the pinned wheels before running the benchmarks.
 
 ```shell
 uv run --locked crates/zip-codec/benches/wheels/fetch.py
@@ -97,14 +97,16 @@ cargo bench -p zip-codec --bench wheel_corpus --locked
 ```
 
 Set `WHEEL_CORPUS_DIR` to override the default cache in `target/wheel-corpus`.
-Run just the `zip-codec` file-backed extraction cases with:
+Filter by operation to run just the file-backed cases.
 
 ```shell
 cargo bench -p zip-codec --bench wheel_corpus --locked -- extract_file_backed
+cargo bench -p zip-codec --bench wheel_corpus --locked -- encode_file_backed
 ```
 
-Each sample opens a warm wheel with `tokio::fs::File` and extracts into a
-fresh directory. Output verification and cleanup run outside the measurement.
+Extraction reads a warm wheel into a fresh directory. Encoding repacks pip's
+package and `.dist-info` directories into a new wheel. Unpacking pip, verifying
+the output, and cleanup are untimed.
 
 ### CodSpeed
 
@@ -115,16 +117,15 @@ changes in pull requests and pushes to `main`, and supports manual runs:
   `zip-codec --bench codec`: CPU simulation on GitHub-hosted Linux runners.
 - `tar-codec --bench comparison`: walltime on CodSpeed Graviton macro runners,
   including filesystem operations.
-- `zip-codec --bench wheel_corpus`: file-backed extraction of the pinned PyPI
-  wheels on CodSpeed Graviton macro runners.
+- `zip-codec --bench wheel_corpus` measures file-backed wheel extraction and
+  pip wheel encoding on CodSpeed Graviton macro runners.
 
 Simulation estimates CPU cost, not elapsed time; compare results within the same
 mode.
 
-By default, the workflow runs all framing and ZIP codec cases and only
-`tar-codec` in the tar comparison. Add the `benchmarks:compare` PR label or
-enable **Compare tar implementations** in a manual run to include `tar` and
-`astral-tokio-tar`.
+The tar comparison runs only `tar-codec` by default. To include `tar` and
+`astral-tokio-tar`, add the `benchmarks:compare` PR label or enable
+**Compare tar implementations** in a manual run.
 
 Build and check all instrumented benchmarks locally with:
 
@@ -133,10 +134,12 @@ uv run --only-dev --locked cargo codspeed build -p tar-framing --bench framing -
 uv run --only-dev --locked cargo codspeed build -p zip-framing --bench framing --locked -m simulation
 uv run --only-dev --locked cargo codspeed build -p zip-codec --bench codec --locked -m simulation --features bench-allocator
 uv run --only-dev --locked cargo codspeed build -p tar-codec --bench comparison --locked -m walltime
+uv run --only-dev --locked cargo codspeed build -p zip-codec --bench wheel_corpus --locked -m walltime
 uv run --only-dev --locked cargo codspeed run -p tar-framing --bench framing -m simulation
 uv run --only-dev --locked cargo codspeed run -p zip-framing --bench framing -m simulation
 uv run --only-dev --locked cargo codspeed run -p zip-codec --bench codec -m simulation
 uv run --only-dev --locked cargo codspeed run -p tar-codec --bench comparison -m walltime
+uv run --only-dev --locked cargo codspeed run -p zip-codec --bench wheel_corpus -m walltime -- _file_backed
 ```
 
 To select only our implementation in the tar comparison target, use:
