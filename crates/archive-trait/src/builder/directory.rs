@@ -14,8 +14,8 @@ use std::{
 use tokio::io::AsyncSeekExt;
 
 use super::{
-    ArchiveBuilder, ArchivedEntry, BufferedFile, BuildEntries, BuildError, BuildFailure, Builder,
-    EntryMetadata, FILE_PAYLOAD_CHUNK_BYTES, FilePayload, arithmetic_overflow,
+    ArchiveBuilder, ArchivedEntry, BuildEntries, BuildError, BuildFailure, Builder, EntryMetadata,
+    FILE_PAYLOAD_CHUNK_BYTES, FilePayload, arithmetic_overflow,
     traversal::{TraversalEntry, TraversalKind, TraversalStream, stream_directory_entries},
 };
 
@@ -125,12 +125,12 @@ async fn write_directory_entries<B: ArchiveBuilder>(
 
 async fn write_prepared_directory_entries<B: ArchiveBuilder>(
     builder: &mut B,
-    entries: Vec<PreparedTraversalEntry>,
+    mut entries: Vec<PreparedTraversalEntry>,
     buffer: &mut Vec<u8>,
     traversal: &mut DirectoryBuild<'_>,
 ) -> Result<(), BuildFailure<B::Error>> {
     let mut files = Vec::new();
-    for entry in entries {
+    for entry in &mut entries {
         let reservation = traversal.entries.preflight_entry(
             &entry.archive_path,
             if matches!(&entry.kind, PreparedTraversalKind::Directory) {
@@ -144,31 +144,25 @@ async fn write_prepared_directory_entries<B: ArchiveBuilder>(
                 || !matches!(entry.kind, PreparedTraversalKind::BufferedFile { .. }))
         {
             // Complete earlier writes before reporting a path collision.
-            builder.write_buffered_files(&files).await?;
+            builder.write_file_members(&mut files).await?;
             files.clear();
         }
         let reservation = reservation.map_err(BuildFailure::recoverable)?;
-        match entry.kind {
+        match &mut entry.kind {
             PreparedTraversalKind::Directory => {
                 builder.write_directory_member(&entry.archive_path).await?;
             }
             PreparedTraversalKind::BufferedFile { range, executable } => {
-                // Commit now to detect collisions within the group. The root
-                // directory was already written, so any failure poisons the builder.
-                traversal
-                    .entries
-                    .commit_entry(&entry.archive_path, reservation);
-                let data = buffer.get(range).ok_or_else(|| {
+                let data = buffer.get(range.clone()).ok_or_else(|| {
                     BuildFailure::recoverable(arithmetic_overflow(
                         "prepared source file buffer range",
                     ))
                 })?;
-                files.push(BufferedFile {
-                    path: entry.archive_path,
-                    data,
-                    metadata: EntryMetadata::default().executable(executable),
-                });
-                continue;
+                files.push((
+                    entry.archive_path.as_str(),
+                    FilePayload::from(data),
+                    EntryMetadata::default().executable(*executable).into(),
+                ));
             }
             PreparedTraversalKind::StreamingFile {
                 file,
@@ -178,33 +172,30 @@ async fn write_prepared_directory_entries<B: ArchiveBuilder>(
             } => {
                 // Release the borrows of the buffer before reusing it for streaming.
                 files = Vec::new();
-                let mut file = tokio::fs::File::from_std(file);
-                file.set_max_buf_size(FILE_PAYLOAD_CHUNK_BYTES);
-                let mut payload =
-                    FilePayload::streaming(size, file, mem::take(buffer), Some(path.as_path()));
-                let result = builder
-                    .write_file_member(
+                FilePayload::streaming(*size, file, Some(path))
+                    .write(
+                        builder,
                         &entry.archive_path,
-                        &mut payload,
-                        EntryMetadata::default().executable(executable).into(),
+                        EntryMetadata::default().executable(*executable).into(),
+                        buffer,
                     )
-                    .await;
-                payload.swap_buffer(buffer);
-                result?;
+                    .await?;
             }
             PreparedTraversalKind::SymbolicLink { target } => {
                 builder
-                    .write_symbolic_link_member(&entry.archive_path, &target)
+                    .write_symbolic_link_member(&entry.archive_path, target)
                     .await?;
             }
         }
+        // Reserve buffered paths before the next collision check. The root
+        // directory has already been written, so a failed batch poisons the builder.
         traversal
             .entries
             .commit_entry(&entry.archive_path, reservation);
         traversal.emitted = true;
     }
     if !files.is_empty() {
-        builder.write_buffered_files(&files).await?;
+        builder.write_file_members(&mut files).await?;
     }
     Ok(())
 }
@@ -232,7 +223,7 @@ enum PreparedTraversalKind {
         executable: bool,
     },
     StreamingFile {
-        file: std::fs::File,
+        file: tokio::fs::File,
         path: PathBuf,
         size: u64,
         executable: bool,
@@ -309,6 +300,8 @@ fn prepare_regular_file(
     let size = metadata.len();
     let executable = is_executable(&metadata);
     if size > BUFFERED_SOURCE_FILE_BYTES as u64 {
+        let mut file = tokio::fs::File::from_std(file);
+        file.set_max_buf_size(FILE_PAYLOAD_CHUNK_BYTES);
         return Ok((
             PreparedTraversalKind::StreamingFile {
                 file,

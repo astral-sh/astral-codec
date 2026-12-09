@@ -46,42 +46,6 @@ impl EntryMetadata {
     }
 }
 
-/// A regular file buffered during recursive directory traversal.
-#[cfg(feature = "fs")]
-#[derive(Debug)]
-pub struct BufferedFile<'a> {
-    /// The validated archive member path.
-    pub path: String,
-    /// The complete file contents.
-    pub data: &'a [u8],
-    /// Metadata for the format's default file options.
-    pub metadata: EntryMetadata,
-}
-
-#[cfg(feature = "fs")]
-impl BufferedFile<'_> {
-    /// Writes files individually through [`ArchiveBuilder::write_file_member`].
-    pub async fn write_all<B: ArchiveBuilder>(
-        files: &[Self],
-        builder: &mut B,
-    ) -> Result<(), BuildFailure<B::Error>> {
-        for (index, file) in files.iter().enumerate() {
-            builder
-                .write_file_member(
-                    &file.path,
-                    &mut FilePayload::from(file.data),
-                    file.metadata.into(),
-                )
-                .await
-                .map_err(|mut failure| {
-                    failure.poisons_builder |= index > 0;
-                    failure
-                })?;
-        }
-        Ok(())
-    }
-}
-
 /// Controls format-neutral archive construction behavior.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuilderPolicy {
@@ -219,7 +183,7 @@ impl<'a> FilePayload<'a> {
     where
         R: AsyncRead + Send + 'a,
     {
-        Self::streaming(size, source, Vec::new(), None)
+        Self::streaming(size, source, None)
     }
 
     /// Returns the logical, uncompressed source size in bytes.
@@ -248,12 +212,7 @@ impl<'a> FilePayload<'a> {
         }
     }
 
-    fn streaming<R>(
-        size: u64,
-        source: R,
-        buffer: Vec<u8>,
-        filesystem_path: Option<&'a Path>,
-    ) -> Self
+    fn streaming<R>(size: u64, source: R, filesystem_path: Option<&'a Path>) -> Self
     where
         R: AsyncRead + Send + 'a,
     {
@@ -263,11 +222,26 @@ impl<'a> FilePayload<'a> {
             inner: FilePayloadInner::Reader {
                 source: Box::pin(source),
                 filesystem_path,
-                buffer,
+                buffer: Vec::new(),
                 remaining: size,
                 filled: 0,
             },
         }
+    }
+
+    async fn write<B: ArchiveBuilder>(
+        mut self,
+        builder: &mut B,
+        path: &str,
+        options: B::FileOptions,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), BuildFailure<B::Error>> {
+        self.swap_buffer(buffer);
+        let mut files = [(path, self, options)];
+        let result = builder.write_file_members(&mut files).await;
+        let [(_, mut payload, _)] = files;
+        payload.swap_buffer(buffer);
+        result
     }
 
     fn swap_buffer(&mut self, buffer: &mut Vec<u8>) {
@@ -346,7 +320,7 @@ pub struct BuildFailure<E> {
 }
 
 impl<E> BuildFailure<E> {
-    /// Reports a failure that occurred before the hook wrote any output.
+    /// Reports a failure before writing the current member or archive terminator.
     pub fn recoverable(error: impl Into<BuildError<E>>) -> Self {
         Self {
             error: error.into(),
@@ -370,9 +344,8 @@ impl<E> BuildFailure<E> {
 /// doing so bypasses builder policy, collision tracking, and cancellation
 /// poisoning. Use [`Self::builder`] and then the [`Builder`] APIs instead.
 ///
-/// Hook implementations must return [`BuildFailure::recoverable`] only when the
-/// failed invocation wrote no output. Any failure after output may have begun
-/// must use [`BuildFailure::poisoned`].
+/// Return [`BuildFailure::poisoned`] if the current member or archive terminator
+/// may be partially written. [`Builder`] tracks earlier writes during traversal.
 #[expect(
     async_fn_in_trait,
     reason = "archive writers may be !Send and run on a local executor"
@@ -401,27 +374,15 @@ pub trait ArchiveBuilder: Sized {
     /// Writes any format-specific archive terminator or index.
     async fn finish_archive(&mut self) -> Result<(), BuildFailure<Self::Error>>;
 
-    /// Writes one regular-file member and its complete payload.
+    /// Writes files in order. Read each [`FilePayload`] to completion with
+    /// [`FilePayload::next_chunk`].
     ///
-    /// Implementations must call [`FilePayload::next_chunk`] through
-    /// completion and classify failures using [`BuildFailure`].
-    async fn write_file_member(
+    /// Only consecutive files buffered during directory traversal are grouped.
+    /// [`Builder::add_file`] and streamed files always pass a single member.
+    async fn write_file_members(
         &mut self,
-        path: &str,
-        payload: &mut FilePayload<'_>,
-        options: Self::FileOptions,
+        files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
     ) -> Result<(), BuildFailure<Self::Error>>;
-
-    /// Writes consecutive buffered files from [`Builder::add_directory_all`].
-    ///
-    /// Write the files in order and complete all writes before returning.
-    #[cfg(feature = "fs")]
-    async fn write_buffered_files(
-        &mut self,
-        files: &[BufferedFile<'_>],
-    ) -> Result<(), BuildFailure<Self::Error>> {
-        BufferedFile::write_all(files, self).await
-    }
 
     /// Writes one directory member.
     async fn write_directory_member(&mut self, path: &str)
@@ -475,19 +436,20 @@ impl<B: ArchiveBuilder> Builder<B> {
         let (path, reservation) = self
             .state
             .prepare_entry(&path, ArchivedEntry::NonDirectory)?;
-        let mut payload = payload.into();
+        let payload = payload.into();
         if payload.started {
             return Err(BuildError::FilePayloadAlreadyRead);
         }
 
-        let options = options.into();
-        payload.swap_buffer(&mut self.state.source_buffer);
         self.state.begin_write();
-        let result = self
-            .backend
-            .write_file_member(path, &mut payload, options)
+        let result = payload
+            .write(
+                &mut self.backend,
+                path,
+                options.into(),
+                &mut self.state.source_buffer,
+            )
             .await;
-        payload.swap_buffer(&mut self.state.source_buffer);
         self.state.complete_write(result, false)?;
 
         self.state.entries.commit_entry(path, reservation);
@@ -762,22 +724,22 @@ mod tests {
             Ok(())
         }
 
-        async fn write_file_member(
+        async fn write_file_members(
             &mut self,
-            _path: &str,
-            payload: &mut FilePayload<'_>,
-            _options: Self::FileOptions,
+            files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
         ) -> Result<(), BuildFailure<Self::Error>> {
             if mem::take(&mut self.fail_next_file) {
                 return Err(BuildFailure::recoverable(BuildError::Encoder(TestError)));
             }
-            loop {
-                match payload.next_chunk::<TestError>().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Ok(()),
-                    Err(error) => return Err(BuildFailure::recoverable(error)),
-                }
+            for (_, payload, _) in files {
+                while payload
+                    .next_chunk()
+                    .await
+                    .map_err(BuildFailure::recoverable)?
+                    .is_some()
+                {}
             }
+            Ok(())
         }
 
         async fn write_directory_member(

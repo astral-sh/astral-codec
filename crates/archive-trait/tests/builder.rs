@@ -29,6 +29,7 @@ enum RecordedEntry {
         data: Vec<u8>,
         executable: bool,
         chunks: usize,
+        batch_size: usize,
         options: Option<String>,
     },
     Directory(String),
@@ -45,6 +46,7 @@ impl RecordedEntry {
             data: data.to_vec(),
             executable,
             chunks: 1,
+            batch_size: 1,
             options: None,
         }
     }
@@ -133,38 +135,40 @@ impl ArchiveBuilder for MockFormat {
         Ok(())
     }
 
-    async fn write_file_member(
+    async fn write_file_members(
         &mut self,
-        path: &str,
-        payload: &mut FilePayload<'_>,
-        options: Self::FileOptions,
+        files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
     ) -> Result<(), BuildFailure<Self::Error>> {
-        if self.recoverable_failure.as_deref() == Some(path) {
-            return Err(BuildFailure::recoverable(BuildError::Encoder(MockError)));
-        }
-        if self.poisoned_failure.as_deref() == Some(path) {
-            return Err(BuildFailure::poisoned(BuildError::Encoder(MockError)));
-        }
-        self.truncate_source();
-        let mut data = Vec::new();
-        let mut chunks = 0;
-        loop {
-            match payload.next_chunk().await {
-                Ok(Some(chunk)) => {
-                    chunks += 1;
-                    data.extend_from_slice(chunk);
-                }
-                Ok(None) => break,
-                Err(error) => return Err(BuildFailure::poisoned(error)),
+        let batch_size = files.len();
+        for (path, payload, options) in files {
+            if self.recoverable_failure.as_deref() == Some(*path) {
+                return Err(BuildFailure::recoverable(BuildError::Encoder(MockError)));
             }
+            if self.poisoned_failure.as_deref() == Some(*path) {
+                return Err(BuildFailure::poisoned(BuildError::Encoder(MockError)));
+            }
+            self.truncate_source();
+            let mut data = Vec::new();
+            let mut chunks = 0;
+            loop {
+                match payload.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        chunks += 1;
+                        data.extend_from_slice(chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => return Err(BuildFailure::poisoned(error)),
+                }
+            }
+            self.entries.borrow_mut().push(RecordedEntry::File {
+                path: (*path).to_owned(),
+                data,
+                executable: options.metadata.is_executable(),
+                chunks,
+                batch_size,
+                options: options.custom.take(),
+            });
         }
-        self.entries.borrow_mut().push(RecordedEntry::File {
-            path: path.to_owned(),
-            data,
-            executable: options.metadata.is_executable(),
-            chunks,
-            options: options.custom,
-        });
         Ok(())
     }
 
@@ -287,6 +291,7 @@ async fn manual_entries_preserve_order_metadata_options_and_collision_state() {
                 data: b"run".to_vec(),
                 executable: true,
                 chunks: 1,
+                batch_size: 1,
                 options: Some("custom".to_owned()),
             },
             RecordedEntry::file("README", b"hello", false),
@@ -319,6 +324,7 @@ async fn manual_entries_stream_async_sources_in_bounded_chunks() {
             data,
             executable: false,
             chunks: 2,
+            batch_size: 1,
             options: None,
         }] if path == "streamed"
             && data.len() == LARGE_FILE_BYTES
@@ -538,13 +544,17 @@ async fn recursive_build_sorts_entries_batches_small_files_and_streams_large_fil
     )));
     assert!(entries.iter().any(|entry| matches!(
         entry,
-        RecordedEntry::File { path, data, chunks, .. }
+        RecordedEntry::File { path, data, chunks, batch_size: 1, .. }
             if path == "tree/sub/large" && data.len() == LARGE_FILE_BYTES && *chunks == 2
     )));
     assert!(entries.iter().any(|entry| matches!(
         entry,
         RecordedEntry::File { path, data, chunks, executable: false, .. }
             if path == "tree/z" && data == b"last" && *chunks == 1
+    )));
+    assert!(entries.iter().any(|entry| matches!(
+        entry,
+        RecordedEntry::File { path, batch_size, .. } if path == "tree/batch/a" && *batch_size > 1
     )));
     for (name, byte) in [("a", b'a'), ("b", b'b'), ("c", b'c')] {
         let path = format!("tree/batch/{name}");

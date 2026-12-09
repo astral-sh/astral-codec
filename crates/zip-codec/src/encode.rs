@@ -16,8 +16,7 @@ use std::{
 };
 
 use archive_trait::{
-    ArchiveBuilder, BuildError, EntryMetadata, FilePayload,
-    builder::{BufferedFile, BuildFailure},
+    ArchiveBuilder, BuildError, EntryMetadata, FilePayload, builder::BuildFailure,
 };
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use thiserror::Error;
@@ -362,27 +361,27 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
 
     async fn write_parallel(
         &mut self,
-        files: &[BufferedFile<'_>],
+        files: &mut [(&str, FilePayload<'_>, ZipFileOptions)],
     ) -> Result<(), BuildError<EncodeError>> {
         let mut pending = VecDeque::new();
-        let mut files = files.iter();
+        let mut files = files.iter_mut();
         let mut validation = Ok(());
         loop {
             // Pending members count against the budget before they have offsets.
             while pending.len() < self.parallelism
                 && validation.is_ok()
-                && let Some(file) = files.next()
+                && let Some((path, payload, options)) = files.next()
             {
-                let method = if file.data.is_empty() {
+                let size = payload.size();
+                let method = if size == 0 {
                     CompressionMethod::Stored
                 } else {
                     CompressionMethod::Deflate
                 };
                 let kind = EntryKind::File {
-                    executable: file.metadata.is_executable(),
+                    executable: options.metadata.is_executable(),
                 };
-                let size = file.data.len() as u64;
-                let (header, budget) = match self.prepare_member(&file.path, method, kind, size) {
+                let (header, budget) = match self.prepare_member(path, method, kind, size) {
                     Ok(member) => member,
                     Err(error) => {
                         // Earlier writes must finish and their errors take precedence.
@@ -392,12 +391,12 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
                 };
                 self.budget = budget;
                 self.count += 1;
-                let task = (!file.data.is_empty()).then(|| {
-                    DeflateTask::start(
-                        file.data.to_vec(),
-                        header.local_header_size(),
-                        self.deflate_level,
-                    )
+                let mut data = Vec::new();
+                while let Some(chunk) = payload.next_chunk().await? {
+                    data.extend_from_slice(chunk);
+                }
+                let task = (!data.is_empty()).then(|| {
+                    DeflateTask::start(data, header.local_header_size(), self.deflate_level)
                 });
                 pending.push_back((header, size, task));
             }
@@ -458,26 +457,38 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
             .map_err(BuildFailure::poisoned)
     }
 
-    async fn write_file_member(
+    async fn write_file_members(
         &mut self,
-        path: &str,
-        payload: &mut FilePayload<'_>,
-        options: Self::FileOptions,
+        files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
     ) -> Result<(), BuildFailure<Self::Error>> {
-        let method = if payload.size() == 0 {
-            CompressionMethod::Stored
-        } else {
-            options.compression.unwrap_or(self.method)
-        };
-        self.add_member(
-            path,
-            method,
-            EntryKind::File {
-                executable: options.metadata.is_executable(),
-            },
-            payload,
-        )
-        .await
+        if self.parallelism > 1
+            && files.len() > 1
+            && files.iter().all(|(_, _, options)| {
+                options.compression.unwrap_or(self.method) == CompressionMethod::Deflate
+            })
+        {
+            return self
+                .write_parallel(files)
+                .await
+                .map_err(BuildFailure::poisoned);
+        }
+        for (path, payload, options) in files {
+            let method = if payload.size() == 0 {
+                CompressionMethod::Stored
+            } else {
+                options.compression.unwrap_or(self.method)
+            };
+            self.add_member(
+                path,
+                method,
+                EntryKind::File {
+                    executable: options.metadata.is_executable(),
+                },
+                payload,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn write_directory_member(
@@ -496,18 +507,6 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
             &mut FilePayload::from(&b""[..]),
         )
         .await
-    }
-
-    async fn write_buffered_files(
-        &mut self,
-        files: &[BufferedFile<'_>],
-    ) -> Result<(), BuildFailure<Self::Error>> {
-        if self.parallelism < 2 || files.len() < 2 || self.method != CompressionMethod::Deflate {
-            return BufferedFile::write_all(files, self).await;
-        }
-        self.write_parallel(files)
-            .await
-            .map_err(BuildFailure::poisoned)
     }
 
     async fn write_symbolic_link_member(
