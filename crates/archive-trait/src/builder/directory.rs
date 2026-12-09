@@ -96,25 +96,29 @@ async fn write_directory_entries<B: ArchiveBuilder>(
     entries: &mut TraversalStream,
     traversal: &mut DirectoryBuild<'_>,
 ) -> Result<(), BuildFailure<B::Error>> {
-    while let Some(entries) = entries.recv().await {
-        let mut entries = VecDeque::from(entries);
-        while !entries.is_empty() {
-            let buffer = mem::take(&mut traversal.source_buffer);
-            let (prepared, remaining) = prepare_directory_entries(entries, buffer)
-                .await
-                .map_err(SourceError::into_build_error)
-                .map_err(BuildFailure::recoverable)?;
-            entries = remaining;
-            let PreparedDirectoryBatch {
-                entries: prepared_entries,
-                mut buffer,
-            } = prepared;
-            let result =
-                write_prepared_directory_entries(builder, prepared_entries, &mut buffer, traversal)
-                    .await;
-            traversal.source_buffer = buffer;
-            result?;
-        }
+    let mut remaining = VecDeque::new();
+    let mut next = prepare_directory_entries(
+        entries,
+        &mut remaining,
+        mem::take(&mut traversal.source_buffer),
+    )
+    .await;
+    while let Some(PreparedDirectoryBatch {
+        entries: prepared,
+        mut buffer,
+    }) = next
+        .map_err(SourceError::into_build_error)
+        .map_err(BuildFailure::recoverable)?
+    {
+        let spare = mem::take(&mut traversal.source_buffer);
+        let (read, write) = tokio::join!(
+            prepare_directory_entries(entries, &mut remaining, spare),
+            write_prepared_directory_entries(builder, prepared, &mut buffer, traversal),
+        );
+        traversal.source_buffer = buffer;
+        // Report errors in traversal order, even if the next read failed first.
+        write?;
+        next = read;
     }
     Ok(())
 }
@@ -224,10 +228,19 @@ enum PreparedTraversalKind {
 }
 
 async fn prepare_directory_entries(
-    mut entries: VecDeque<TraversalEntry>,
+    traversal: &mut TraversalStream,
+    remaining: &mut VecDeque<TraversalEntry>,
     mut buffer: Vec<u8>,
-) -> Result<(PreparedDirectoryBatch, VecDeque<TraversalEntry>), SourceError> {
-    tokio::task::spawn_blocking(move || {
+) -> Result<Option<PreparedDirectoryBatch>, SourceError> {
+    let mut entries = if remaining.is_empty() {
+        let Some(entries) = traversal.recv().await else {
+            return Ok(None);
+        };
+        entries.into()
+    } else {
+        mem::take(remaining)
+    };
+    let (batch, rest) = tokio::task::spawn_blocking(move || {
         buffer.clear();
         let mut prepared = Vec::with_capacity(entries.len());
         while let Some(entry) = entries.pop_front() {
@@ -257,7 +270,9 @@ async fn prepare_directory_entries(
         ))
     })
     .await
-    .map_err(SourceError::BlockingTask)?
+    .map_err(SourceError::BlockingTask)??;
+    *remaining = rest;
+    Ok(Some(batch))
 }
 
 fn prepare_regular_file(
