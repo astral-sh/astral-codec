@@ -372,6 +372,11 @@ async fn output_and_short_source_errors_poison_builders() -> TestResult {
         Err(BuildError::Encoder(_))
     ));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_build_reports_errors_in_archive_order() -> TestResult {
     let source = tempfile::tempdir()?;
     let package = source.path().join("package");
     fs::create_dir(&package)?;
@@ -393,6 +398,7 @@ async fn output_and_short_source_errors_poison_builders() -> TestResult {
             LimitExceeded::EntryCount(3)
         )))
     ));
+    assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
 
     // A write error on 'b' takes precedence over the entry limit on 'c'.
     let mut builder = ZipEncoder::new(FailingWriter::new(Fault::WriteAfter(150)))
@@ -443,25 +449,30 @@ async fn cancellation_after_output_starts_poisoning_the_builder() -> TestResult 
 async fn parallel_recursive_build_matches_serial_output() -> TestResult {
     let source = tempfile::tempdir()?;
     fs::write(source.path().join("a.bin"), source_bytes(131_089))?;
-    fs::write(source.path().join("b.rs"), include_bytes!("encode.rs"))?;
+    fs::write(source.path().join("b.bin"), [b'b'; 8192])?;
     fs::write(source.path().join("c.txt"), b"small")?;
     fs::write(source.path().join("empty"), b"")?;
     fs::write(source.path().join("large"), vec![0; 2 * 1024 * 1024 + 3])?;
     fs::write(source.path().join("tail"), b"after streamed file")?;
     let encode = async |level, parallelism| -> Result<_, Box<dyn Error>> {
-        let mut output = Cursor::new(Vec::new());
-        let mut builder = ZipEncoder::new(&mut output)
+        let mut builder = ZipEncoder::new(FailingWriter::new(Fault::None))
             .with_deflate_level(level)?
             .with_parallelism(parallelism)
             .builder();
         builder.add_directory_all(source.path()).await?;
-        builder.finish().await?;
-        Ok(output.into_inner())
+        Ok(builder.finish_into_inner().await?.into_inner())
     };
     // At level 0, block boundaries also depend on the output buffer size.
     for level in [0, 5, 6] {
         let serial = encode(level, 1).await?;
-        assert!(encode(level, 2).await? == serial, "level {level}");
+        let parallel = encode(level, 2).await?;
+        assert!(parallel.inner == serial.inner, "level {level}");
+        // Only the serial encoder needs to seek back to fill in a.bin's header.
+        assert_eq!(
+            serial.seeks.get(),
+            parallel.seeks.get() + 2,
+            "level {level}"
+        );
     }
     Ok(())
 }

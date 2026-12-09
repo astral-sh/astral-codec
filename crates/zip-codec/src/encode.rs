@@ -171,10 +171,9 @@ impl<W> ZipEncoder<W> {
 
     /// Limits concurrent DEFLATE jobs in [`archive_trait::Builder::add_directory_all`].
     ///
-    /// Encoding is serial by default and when `files` is 0 or 1. Only
-    /// consecutive buffered files are compressed in parallel. Each job on
-    /// Tokio's blocking pool copies its input and buffers its output.
-    /// Members are written in traversal order.
+    /// Encoding is serial by default and when `files` is 0 or 1. For consecutive
+    /// buffered files, the encoder copies each input to Tokio's blocking pool
+    /// and writes the compressed results in traversal order.
     pub fn with_parallelism(mut self, files: usize) -> Self {
         self.parallelism = files;
         self

@@ -558,9 +558,9 @@ pub enum BuildError<E> {
         #[source]
         source: io::Error,
     },
-    /// A blocking filesystem operation failed to complete.
+    /// A blocking archive task failed to complete.
     #[cfg(feature = "fs")]
-    #[error("failed to complete blocking archive filesystem operation: {0}")]
+    #[error("blocking archive task failed: {0}")]
     BlockingTask(#[from] tokio::task::JoinError),
     /// The builder cannot continue because a prior failure may have written bytes.
     #[error("archive builder is poisoned after a previous partial write")]

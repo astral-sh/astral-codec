@@ -812,8 +812,11 @@ async fn early_failures_leave_builders_usable_but_late_failures_poison_them() {
 
     let source = temp.path().join("tree");
     std::fs::create_dir(&source).expect("source directory should be created");
+    std::fs::write(source.join("a"), b"first").expect("first file should be written");
     std::fs::write(source.join("file"), b"new").expect("source file should be written");
-    let mut builder = MockFormat::new().builder();
+    let format = MockFormat::new();
+    let entries = format.entries();
+    let mut builder = format.builder();
     builder
         .add_file(
             "tree/file",
@@ -826,6 +829,10 @@ async fn early_failures_leave_builders_usable_but_late_failures_poison_them() {
         builder.add_directory_all(&source).await,
         Err(BuildError::PathCollision { .. })
     ));
+    assert_eq!(
+        entries.borrow().last(),
+        Some(&RecordedEntry::file("tree/a", b"first", false))
+    );
     assert!(matches!(
         builder
             .add_file("other", b"".as_slice(), EntryMetadata::default(),)
