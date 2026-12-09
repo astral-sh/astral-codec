@@ -108,6 +108,27 @@ Extraction reads a warm wheel into a fresh directory. Encoding repacks pip's
 package and `.dist-info` directories into a new wheel. Unpacking pip, verifying
 the output, and cleanup are untimed.
 
+The buffered benchmarks compare individual `add_file` calls with `add_files`
+at 1 (serial), 2, 4, and 8 jobs.
+
+```shell
+cargo bench -p zip-codec --bench wheel_corpus --locked -- encode_buffered
+```
+
+These cases encode the `pip/` files from uv's pinned pip 25.2 wheel and a
+three-file Python package. Each sample writes a fresh in-memory ZIP from
+the same uncompressed buffers. Loading the inputs and checking the decoded
+files are untimed.
+
+To measure peak RSS on macOS, set `BENCH` to the executable path printed by
+`cargo bench` with `--no-run` and run each case separately.
+
+```shell
+/usr/bin/time -l "$BENCH" --bench 'encode_buffered_batch::4::pip-25\.2/zip-codec$'
+```
+
+Peak RSS includes the input buffers, output archive, and benchmark setup.
+
 ### CodSpeed
 
 [The benchmark workflow](.github/workflows/benchmark.yml) runs for relevant

@@ -32,6 +32,37 @@ a local header, so files opened in append mode are unsupported.
 The builder also supports `add_directory` and `add_directory_all` through
 [archive-trait](../archive-trait).
 
+### Buffered files
+
+Use `add_files` to submit files in archive order. Each tuple takes the final
+path, the uncompressed bytes, and either `EntryMetadata` or `ZipFileOptions`.
+
+```rust
+use zip_codec::{ArchiveBuilder as _, EntryMetadata, ZipEncoder};
+
+let mut builder = ZipEncoder::new(&mut writer).with_parallelism(4).builder();
+let metadata = EntryMetadata::default();
+builder.add_files([
+    ("README", b"Hello".as_slice(), metadata),
+    ("bin/tool", b"#!/bin/sh\n".as_slice(), metadata.executable(true)),
+]).await?;
+builder.finish().await?;
+```
+
+Encoding is serial by default. With parallelism enabled, the encoder copies
+up to the configured number of DEFLATE inputs to Tokio's blocking pool.
+The caller controls the size of each batch. Use `add_file` with a reader
+for large files.
+
+Outside a Tokio runtime, buffered files use serial encoding. To enable workers
+with a synchronous executor, keep a runtime entered while polling the builder.
+
+```rust
+let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+let _guard = runtime.enter();
+futures_lite::future::block_on(builder.add_files(files))?;
+```
+
 ## Extraction
 
 ```rust

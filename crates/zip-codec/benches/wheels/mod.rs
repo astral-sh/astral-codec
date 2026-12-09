@@ -35,8 +35,14 @@ impl fmt::Display for Case {
 #[derive(Deserialize)]
 struct Wheel<'a> {
     name: &'a str,
-    #[serde(default)]
-    encode: bool,
+    encode: Option<Encoding>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Encoding {
+    FileBacked,
+    Buffered,
 }
 
 fn wheels() -> impl Iterator<Item = Wheel<'static>> {
@@ -46,25 +52,40 @@ fn wheels() -> impl Iterator<Item = Wheel<'static>> {
 }
 
 pub(super) fn encoding_cases() -> impl Iterator<Item = Case> {
-    wheels().filter(|wheel| wheel.encode).map(|wheel| Case {
-        name: wheel.name,
-        implementation: Implementation::ZipCodec,
-    })
+    wheels()
+        .filter(|wheel| wheel.encode == Some(Encoding::FileBacked))
+        .map(|wheel| Case {
+            name: wheel.name,
+            implementation: Implementation::ZipCodec,
+        })
+}
+
+pub(super) fn buffered_cases() -> impl Iterator<Item = Case> {
+    wheels()
+        .filter(|wheel| wheel.encode == Some(Encoding::Buffered))
+        .map(|wheel| wheel.name)
+        .chain(["tiny"])
+        .map(|name| Case {
+            name,
+            implementation: Implementation::ZipCodec,
+        })
 }
 
 pub(super) fn cases() -> impl Iterator<Item = Case> {
-    wheels().filter(|wheel| !wheel.encode).flat_map(|wheel| {
-        [
-            Implementation::ZipCodec,
-            Implementation::Zip,
-            Implementation::AsyncZip,
-        ]
-        .into_iter()
-        .map(move |implementation| Case {
-            name: wheel.name,
-            implementation,
+    wheels()
+        .filter(|wheel| wheel.encode.is_none())
+        .flat_map(|wheel| {
+            [
+                Implementation::ZipCodec,
+                Implementation::Zip,
+                Implementation::AsyncZip,
+            ]
+            .into_iter()
+            .map(move |implementation| Case {
+                name: wheel.name,
+                implementation,
+            })
         })
-    })
 }
 
 pub(super) fn runtime() -> Runtime {

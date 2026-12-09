@@ -22,7 +22,8 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use thiserror::Error;
 use tokio::{
     io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    task::{JoinHandle, spawn_blocking},
+    runtime::Handle,
+    task::JoinHandle,
 };
 use zip_framing::{
     Budget, BudgetError, CompressionMethod, LimitExceeded, Limits,
@@ -169,11 +170,17 @@ impl<W> ZipEncoder<W> {
         Ok(self)
     }
 
-    /// Limits concurrent DEFLATE jobs in [`archive_trait::Builder::add_directory_all`].
+    /// Limits concurrent DEFLATE jobs in [`archive_trait::Builder::add_files`]
+    /// and [`archive_trait::Builder::add_directory_all`].
     ///
-    /// Encoding is serial by default and when `files` is 0 or 1. For consecutive
-    /// buffered files, the encoder copies each input to Tokio's blocking pool
-    /// and writes the compressed results in traversal order.
+    /// Encoding is serial by default, when `files` is 0 or 1, or outside a
+    /// Tokio runtime. For buffered groups, the encoder copies up to `files`
+    /// inputs to Tokio's blocking pool and writes results in input order.
+    /// Stored files and [`archive_trait::Builder::add_file`] use the calling task.
+    ///
+    /// When polling with another executor such as `futures_lite::future::block_on`,
+    /// keep a [`tokio::runtime::Runtime::enter`] guard alive on the polling thread
+    /// to enable parallel compression. Filesystem traversal itself requires Tokio.
     pub fn with_parallelism(mut self, files: usize) -> Self {
         self.parallelism = files;
         self
@@ -370,6 +377,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
     async fn write_parallel(
         &mut self,
         files: &mut [(&str, FilePayload<'_>, ZipFileOptions)],
+        runtime: &Handle,
     ) -> Result<(), BuildError<EncodeError>> {
         let mut pending = VecDeque::new();
         let mut files = files.iter_mut();
@@ -389,25 +397,34 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
                         break;
                     }
                 };
-                let mut data = Vec::new();
-                while let Some(chunk) = payload.next_chunk().await? {
-                    data.extend_from_slice(chunk);
-                }
-                let task = (!data.is_empty()).then(|| {
-                    DeflateTask::start(data, header.local_header_size(), self.deflate_level)
-                });
-                pending.push_back((header, size, task));
+                let task = if method == CompressionMethod::Deflate {
+                    let mut data = Vec::new();
+                    while let Some(chunk) = payload.next_chunk().await? {
+                        data.extend_from_slice(chunk);
+                    }
+                    Some(DeflateTask::start(
+                        runtime,
+                        data,
+                        header.local_header_size(),
+                        self.deflate_level,
+                    ))
+                } else {
+                    // Stored members retain their borrowed inputs until their turn.
+                    None
+                };
+                pending.push_back((header, payload, task));
             }
 
-            let Some((header, size, task)) = pending.pop_front() else {
+            let Some((header, payload, task)) = pending.pop_front() else {
                 return validation;
             };
-            let (crc, mut bytes) = match task {
-                Some(mut task) => (&mut task.0).await??,
-                None => (0, vec![0; header.local_header_size()]),
-            };
-            self.write_buffered_member(header, size, crc, &mut bytes)
-                .await?;
+            if let Some(mut task) = task {
+                let (crc, mut bytes) = (&mut task.0).await??;
+                self.write_buffered_member(header, payload.size(), crc, &mut bytes)
+                    .await?;
+            } else {
+                self.write_member(header, payload).await?;
+            }
         }
     }
 
@@ -461,14 +478,16 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
     ) -> Result<(), BuildFailure<Self::Error>> {
         if self.parallelism > 1
             && files.len() > 1
-            && files.iter().all(|(_, _, options)| {
-                options.compression.unwrap_or(self.method) == CompressionMethod::Deflate
-            })
+            && let Ok(runtime) = Handle::try_current()
         {
-            return self
-                .write_parallel(files)
-                .await
-                .map_err(BuildFailure::poisoned);
+            let count = self.count;
+            return self.write_parallel(files, &runtime).await.map_err(|error| {
+                if self.count == count {
+                    BuildFailure::recoverable(error)
+                } else {
+                    BuildFailure::poisoned(error)
+                }
+            });
         }
         for (path, payload, options) in files {
             let (method, kind) = options.resolve(self.method, payload.size());
@@ -557,8 +576,8 @@ fn compress_step(
 struct DeflateTask(JoinHandle<Result<(u32, Vec<u8>), EncodeError>>);
 
 impl DeflateTask {
-    fn start(data: Vec<u8>, header_size: usize, level: Compression) -> Self {
-        Self(spawn_blocking(move || {
+    fn start(runtime: &Handle, data: Vec<u8>, header_size: usize, level: Compression) -> Self {
+        let job = move || {
             let mut crc = Crc::new();
             let mut compressor = Compress::new(level, false);
             // Keep the same chunk boundaries as serial encoding. At level 0
@@ -581,7 +600,10 @@ impl DeflateTask {
             }
             bytes.truncate(used);
             Ok((crc.sum(), bytes))
-        }))
+        };
+        #[cfg(test)]
+        let job = tests::observe(job);
+        Self(runtime.spawn_blocking(job))
     }
 }
 
@@ -640,5 +662,96 @@ impl From<BudgetError> for EncodeError {
             BudgetError::Limit(limit) => Self::Limit(limit),
             BudgetError::Overflow(_) => Self::Overflow,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Cursor,
+        sync::mpsc::{self, Receiver, Sender},
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    use super::*;
+
+    // The test can pause each worker after it starts and observe its completion.
+    struct Worker {
+        progress: Receiver<()>,
+        resume: Sender<()>,
+    }
+
+    tokio::task_local! {
+        static SUBMITTED: Sender<Worker>;
+    }
+
+    pub(super) fn observe<T>(job: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let channels = SUBMITTED.try_with(|submitted| {
+            let (report, progress) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            submitted
+                .send(Worker { progress, resume })
+                .expect("report submission");
+            (report, wait)
+        });
+        move || {
+            let Ok((report, wait)) = channels else {
+                return job();
+            };
+            report.send(()).expect("report start");
+            receive(&wait);
+            let result = job();
+            report.send(()).expect("report completion");
+            result
+        }
+    }
+
+    fn receive<T>(receiver: &Receiver<T>) -> T {
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker synchronization")
+    }
+
+    #[tokio::test]
+    async fn bounds_outstanding_jobs_and_writes_in_input_order()
+    -> Result<(), BuildError<EncodeError>> {
+        let files = [
+            ("a", b"a".as_slice()),
+            ("b", b"b".as_slice()),
+            ("c", b"c".as_slice()),
+        ]
+        .map(|(path, data)| (path, data, EntryMetadata::default()));
+        let mut serial = ZipEncoder::new(Cursor::new(Vec::new())).builder();
+        serial.add_files(files).await?;
+        let mut parallel = ZipEncoder::new(Cursor::new(Vec::new()))
+            .with_parallelism(2)
+            .builder();
+        {
+            let mut build = std::pin::pin!(parallel.add_files(files));
+            let (submitted, workers) = mpsc::channel();
+            SUBMITTED.sync_scope(submitted, || {
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(build.as_mut().poll(&mut context).is_pending());
+                let first = receive(&workers);
+                let second = receive(&workers);
+                // Both workers must start before either can finish.
+                receive(&first.progress);
+                receive(&second.progress);
+                second.resume.send(()).expect("resume second worker");
+                receive(&second.progress);
+                // Even a completed result counts against the bound until written.
+                assert!(build.as_mut().poll(&mut context).is_pending());
+                assert!(workers.try_recv().is_err());
+                first.resume.send(()).expect("resume first worker");
+                receive(&first.progress);
+            });
+            build.await?;
+        }
+        assert_eq!(
+            parallel.finish_into_inner().await?.into_inner(),
+            serial.finish_into_inner().await?.into_inner()
+        );
+        Ok(())
     }
 }

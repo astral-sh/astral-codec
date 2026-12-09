@@ -303,6 +303,64 @@ async fn manual_entries_preserve_order_metadata_options_and_collision_state() {
 }
 
 #[tokio::test]
+async fn buffered_batches_share_collision_state_with_manual_entries() {
+    let format = MockFormat::new();
+    let entries = format.entries();
+    let mut builder = format.builder();
+    let file = |path| (path, b"data".as_slice(), EntryMetadata::default());
+    builder.add_directory("lib/").await.expect("directory");
+    builder
+        .add_files([file("bin/tool"), file("lib/data")])
+        .await
+        .expect("buffered files should be added together");
+    for path in ["lib", "bin", "bin/tool", "bin/tool/child"] {
+        assert!(matches!(
+            builder.add_files([file(path), file("next")]).await,
+            Err(BuildError::PathCollision { .. })
+        ));
+    }
+    assert!(matches!(
+        builder.add_directory("lib/data").await,
+        Err(BuildError::PathCollision { .. })
+    ));
+    builder
+        .add_files([file("next")])
+        .await
+        .expect("rejected batches should not reserve later paths");
+    assert!(matches!(
+        entries.borrow().as_slice(),
+        [
+            RecordedEntry::Directory(_),
+            RecordedEntry::File { batch_size: 2, .. },
+            RecordedEntry::File { batch_size: 2, .. },
+            RecordedEntry::File { batch_size: 1, .. }
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn collisions_within_a_batch_poison_after_the_valid_prefix() {
+    for (first, second) in [("a", "a"), ("a", "a/b"), ("a/b", "a")] {
+        let format = MockFormat::new();
+        let entries = format.entries();
+        let mut builder = format.builder();
+        let files = [first, second].map(|path| (path, b"x".as_slice(), EntryMetadata::default()));
+        assert!(matches!(
+            builder.add_files(files).await,
+            Err(BuildError::PathCollision { path }) if path == "a"
+        ));
+        assert_eq!(
+            entries.borrow().as_slice(),
+            [RecordedEntry::file(first, b"x", false)]
+        );
+        assert!(matches!(
+            builder.add_files::<EntryMetadata>([]).await,
+            Err(BuildError::Poisoned)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn manual_entries_stream_async_sources_in_bounded_chunks() {
     let size = u64::try_from(LARGE_FILE_BYTES).expect("test payload size should fit in u64");
     let format = MockFormat::new();
@@ -455,16 +513,21 @@ async fn name_validation_supports_default_custom_and_disabled_policies() {
     ];
 
     for (policy, path, accepted, context) in policies {
-        let mut builder = MockFormat::new().builder().with_policy(policy);
-        let result = builder
-            .add_file(path, b"".as_slice(), EntryMetadata::default())
-            .await;
-        assert_eq!(result.is_ok(), accepted, "{context}: {result:?}");
-        if !accepted {
-            builder
-                .add_file("accepted", b"ok".as_slice(), EntryMetadata::default())
-                .await
-                .expect("name rejection should leave the builder usable");
+        for batch in [false, true] {
+            let mut builder = MockFormat::new().builder().with_policy(policy);
+            let metadata = EntryMetadata::default();
+            let result = if batch {
+                builder.add_files([(path, b"".as_slice(), metadata)]).await
+            } else {
+                builder.add_file(path, b"".as_slice(), metadata).await
+            };
+            assert_eq!(result.is_ok(), accepted, "{context}: {result:?}");
+            if !accepted {
+                builder
+                    .add_file("accepted", b"ok".as_slice(), metadata)
+                    .await
+                    .expect("name rejection should leave the builder usable");
+            }
         }
     }
 }

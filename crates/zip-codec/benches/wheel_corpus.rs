@@ -19,9 +19,11 @@ use tokio::{
     runtime::Runtime,
 };
 use zip::{CompressionMethod, ZipArchive as SyncZipArchive};
-use zip_codec::{Archive, ArchiveBuilder, Member, ZipArchive, ZipEncoder, extract::ExtractPolicy};
+use zip_codec::{
+    Archive, ArchiveBuilder, EntryMetadata, Member, ZipArchive, ZipEncoder, extract::ExtractPolicy,
+};
 
-use wheels::{Case, Fixture, Implementation, cases, encoding_cases, runtime};
+use wheels::{Case, Fixture, Implementation, buffered_cases, cases, encoding_cases, runtime};
 
 fn read_index(
     fixture: &Fixture,
@@ -325,6 +327,89 @@ fn bench_extraction(bencher: Bencher, fixture: &Fixture, extract: impl Fn(&Path)
         .bench_local_refs(|temp| {
             extract(&temp.path().join("out"));
         });
+}
+
+#[divan::bench(args = buffered_cases(), sample_size = 1, sample_count = 30)]
+fn encode_buffered_individual(bencher: Bencher, case: &Case) {
+    bench_buffered(bencher, case, None);
+}
+
+#[divan::bench(consts = [1, 2, 4, 8], args = buffered_cases(), sample_size = 1, sample_count = 30)]
+fn encode_buffered_batch<const JOBS: usize>(bencher: Bencher, case: &Case) {
+    bench_buffered(bencher, case, Some(JOBS));
+}
+
+fn bench_buffered(bencher: Bencher, case: &Case, jobs: Option<usize>) {
+    let runtime = runtime();
+    let files = if case.name == "tiny" {
+        vec![
+            (
+                "tiny/__init__.py".to_owned(),
+                b"from .main import main\n".to_vec(),
+            ),
+            (
+                "tiny/main.py".to_owned(),
+                b"def main(): return 0\n".to_vec(),
+            ),
+            ("tiny/py.typed".to_owned(), Vec::new()),
+        ]
+    } else {
+        // uv rebuilds the package from these sources and generates fresh metadata.
+        let fixture = Fixture::load(case);
+        let mut files = Vec::new();
+        read(&fixture, case.implementation, &runtime, |path, data| {
+            if let Some(data) = data
+                && path.starts_with("pip/")
+            {
+                files.push((path.to_owned(), data.to_vec()));
+            }
+        });
+        assert!(!files.is_empty());
+        files
+    };
+    let encode = || {
+        runtime.block_on(async {
+            let mut output = Cursor::new(Vec::new());
+            let mut builder = ZipEncoder::new(&mut output)
+                .with_parallelism(jobs.unwrap_or(1))
+                .builder();
+            let members = files
+                .iter()
+                .map(|(path, data)| (path.as_str(), data.as_slice(), EntryMetadata::default()));
+            if jobs.is_some() {
+                builder.add_files(members).await.expect("encode batch");
+            } else {
+                for (path, data, metadata) in members {
+                    builder
+                        .add_file(path, data, metadata)
+                        .await
+                        .expect("encode file");
+                }
+            }
+            builder.finish().await.expect("finish archive");
+            output.into_inner()
+        })
+    };
+
+    bencher
+        .counter(ItemsCount::new(files.len()))
+        .counter(BytesCount::new(
+            files.iter().map(|(_, data)| data.len()).sum::<usize>(),
+        ))
+        .bench_local(|| {
+            black_box(encode());
+        });
+
+    let mut archive = SyncZipArchive::new(Cursor::new(encode())).expect("read encoded archive");
+    assert_eq!(archive.len(), files.len());
+    let mut decoded = Vec::new();
+    for (index, (path, data)) in files.iter().enumerate() {
+        let mut entry = archive.by_index(index).expect("encoded file");
+        assert_eq!(entry.name().expect("file path"), *path);
+        decoded.clear();
+        entry.read_to_end(&mut decoded).expect("decode file");
+        assert_eq!(decoded, *data, "{path}");
+    }
 }
 
 #[divan::bench(args = encoding_cases(), sample_size = 1, sample_count = 30)]
