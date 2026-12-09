@@ -30,7 +30,4 @@ To extract the members to a directory, use `Archive::extract_in` with an
 Call `ArchiveBuilder::builder` on a tar or ZIP encoder to get a `Builder`.
 Pass `EntryMetadata` to `Builder::add_file` to use the encoder's defaults,
 or pass the encoder's file options to override them for one file.
-`Builder::add_files` accepts an ordered iterator of buffered files with the
-same options and path checks. Earlier files may be written before a later
-file fails. In that case the builder is poisoned.
 `Builder::add_directory_all` adds a directory and its contents recursively.

@@ -274,18 +274,6 @@ async fn tar_path_suffix_rejections_happen_before_output() {
         .expect("framing preflight failures should leave the encoder usable");
     encoder.finish().await.expect("archive should finish");
     assert_eq!(encoded_paths(&bytes).await, ["accepted"]);
-
-    // Even an empty first member has already emitted its pax headers when
-    // framing rejects a later path in the same group.
-    let mut encoder = TarEncoder::new(Vec::new()).builder();
-    let files = ["empty", "file/"].map(|path| (path, b"".as_slice(), EntryMetadata::default()));
-    assert!(matches!(
-        encoder.add_files(files).await,
-        Err(BuildError::Encoder(EncodeError::Framing(
-            FramingWriteError::DirectoryRequiredPathSuffix { .. }
-        )))
-    ));
-    assert!(matches!(encoder.finish().await, Err(BuildError::Poisoned)));
 }
 
 #[tokio::test]

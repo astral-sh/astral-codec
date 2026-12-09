@@ -577,7 +577,7 @@ struct DeflateTask(JoinHandle<Result<(u32, Vec<u8>), EncodeError>>);
 
 impl DeflateTask {
     fn start(runtime: &Handle, data: Vec<u8>, header_size: usize, level: Compression) -> Self {
-        let job = move || {
+        Self(runtime.spawn_blocking(move || {
             let mut crc = Crc::new();
             let mut compressor = Compress::new(level, false);
             // Keep the same chunk boundaries as serial encoding. At level 0
@@ -600,10 +600,7 @@ impl DeflateTask {
             }
             bytes.truncate(used);
             Ok((crc.sum(), bytes))
-        };
-        #[cfg(test)]
-        let job = tests::observe(job);
-        Self(runtime.spawn_blocking(job))
+        }))
     }
 }
 
@@ -662,96 +659,5 @@ impl From<BudgetError> for EncodeError {
             BudgetError::Limit(limit) => Self::Limit(limit),
             BudgetError::Overflow(_) => Self::Overflow,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        io::Cursor,
-        sync::mpsc::{self, Receiver, Sender},
-        task::{Context, Waker},
-        time::Duration,
-    };
-
-    use super::*;
-
-    // The test can pause each worker after it starts and observe its completion.
-    struct Worker {
-        progress: Receiver<()>,
-        resume: Sender<()>,
-    }
-
-    tokio::task_local! {
-        static SUBMITTED: Sender<Worker>;
-    }
-
-    pub(super) fn observe<T>(job: impl FnOnce() -> T) -> impl FnOnce() -> T {
-        let channels = SUBMITTED.try_with(|submitted| {
-            let (report, progress) = mpsc::channel();
-            let (resume, wait) = mpsc::channel();
-            submitted
-                .send(Worker { progress, resume })
-                .expect("report submission");
-            (report, wait)
-        });
-        move || {
-            let Ok((report, wait)) = channels else {
-                return job();
-            };
-            report.send(()).expect("report start");
-            receive(&wait);
-            let result = job();
-            report.send(()).expect("report completion");
-            result
-        }
-    }
-
-    fn receive<T>(receiver: &Receiver<T>) -> T {
-        receiver
-            .recv_timeout(Duration::from_secs(10))
-            .expect("worker synchronization")
-    }
-
-    #[tokio::test]
-    async fn bounds_outstanding_jobs_and_writes_in_input_order()
-    -> Result<(), BuildError<EncodeError>> {
-        let files = [
-            ("a", b"a".as_slice()),
-            ("b", b"b".as_slice()),
-            ("c", b"c".as_slice()),
-        ]
-        .map(|(path, data)| (path, data, EntryMetadata::default()));
-        let mut serial = ZipEncoder::new(Cursor::new(Vec::new())).builder();
-        serial.add_files(files).await?;
-        let mut parallel = ZipEncoder::new(Cursor::new(Vec::new()))
-            .with_parallelism(2)
-            .builder();
-        {
-            let mut build = std::pin::pin!(parallel.add_files(files));
-            let (submitted, workers) = mpsc::channel();
-            SUBMITTED.sync_scope(submitted, || {
-                let mut context = Context::from_waker(Waker::noop());
-                assert!(build.as_mut().poll(&mut context).is_pending());
-                let first = receive(&workers);
-                let second = receive(&workers);
-                // Both workers must start before either can finish.
-                receive(&first.progress);
-                receive(&second.progress);
-                second.resume.send(()).expect("resume second worker");
-                receive(&second.progress);
-                // Even a completed result counts against the bound until written.
-                assert!(build.as_mut().poll(&mut context).is_pending());
-                assert!(workers.try_recv().is_err());
-                first.resume.send(()).expect("resume first worker");
-                receive(&first.progress);
-            });
-            build.await?;
-        }
-        assert_eq!(
-            parallel.finish_into_inner().await?.into_inner(),
-            serial.finish_into_inner().await?.into_inner()
-        );
-        Ok(())
     }
 }

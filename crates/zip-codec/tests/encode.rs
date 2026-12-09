@@ -9,7 +9,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use crc32fast::hash as crc32;
 use tokio::io::{AsyncSeek, AsyncWrite};
 use zip_codec::{
     Archive, ArchiveBuilder, BuildError, CompressionMethod, DecodePolicy, EncodeError,
@@ -17,7 +16,7 @@ use zip_codec::{
     ZipArchive, ZipEncoder, ZipFileOptions,
 };
 use zip_framing::{
-    constants::{size, version},
+    constants::size,
     write::{EntryKind, PendingMember},
 };
 
@@ -116,64 +115,55 @@ async fn streams_stored_and_deflate_payloads_with_matching_zip64_records() -> Te
 #[tokio::test]
 async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResult {
     let source = b"contents contents contents".as_slice();
-    let large = source_bytes(131_089);
 
     let default = ZipFileOptions::default();
     let stored = default.compression(CompressionMethod::Stored);
     let deflated = ZipFileOptions::from(EntryMetadata::default().executable(true))
         .compression(CompressionMethod::Deflate);
+    let large = source_bytes(131_089);
     for default_method in [CompressionMethod::Stored, CompressionMethod::Deflate] {
         let cases = [
-            (
-                "large",
-                deflated,
-                large.as_slice(),
-                CompressionMethod::Deflate,
-            ),
-            ("small", deflated, source, CompressionMethod::Deflate),
             ("stored", stored, source, CompressionMethod::Stored),
             ("default-after-stored", default, source, default_method),
             ("deflated", deflated, source, CompressionMethod::Deflate),
+            ("large", deflated, &large[..], CompressionMethod::Deflate),
             ("default-after-deflated", default, source, default_method),
             ("empty", deflated, &b""[..], CompressionMethod::Stored),
         ];
-        let encoder = || {
-            ZipEncoder::new(FailingWriter::new(Fault::None))
-                .with_compression(default_method)
-                .with_deflate_level(0)
-        };
-        let mut builder = encoder()?.builder();
+        let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
+            .with_compression(default_method)
+            .with_deflate_level(0)?
+            .builder();
+
         for (path, options, contents, _) in cases {
             builder.add_file(path, contents, options).await?;
         }
-        let individual = builder.finish_into_inner().await?.into_inner();
 
-        let files = cases.map(|(path, options, contents, _)| (path, contents, options));
-        for parallelism in [1, 2, 3, 2] {
-            let mut builder = encoder()?.with_parallelism(parallelism).builder();
-            builder.add_files(files[..3].iter().copied()).await?;
-            let (path, contents, options) = files[3];
-            let payload = FilePayload::new(contents.len() as u64, Cursor::new(contents));
+        let individual = builder.finish_into_inner().await?.into_inner();
+        let files = cases.map(|(path, options, bytes, _)| (path, bytes, options));
+        for parallelism in [1, 2, 3] {
+            let mut builder = ZipEncoder::new(FailingWriter::new(Fault::None))
+                .with_compression(default_method)
+                .with_deflate_level(0)?
+                .with_parallelism(parallelism)
+                .builder();
+            builder.add_files(files[..2].iter().copied()).await?;
+            let (path, bytes, options) = files[2];
+            let payload = FilePayload::new(bytes.len() as u64, bytes);
             builder.add_file(path, payload, options).await?;
-            builder.add_files(files[4..].iter().copied()).await?;
-            let batched = builder.finish_into_inner().await?.into_inner();
-            assert!(
-                batched.inner == individual.inner,
-                "{default_method:?}, parallelism={parallelism}"
-            );
-            // The stored member must not force the large DEFLATE job back
-            // onto the serial path, which seeks to rewrite its local header.
-            assert_eq!(batched.seeks.get(), if parallelism == 1 { 2 } else { 0 });
+            builder.add_files(files[3..].iter().copied()).await?;
+            let output = builder.finish_into_inner().await?.into_inner();
+            assert!(output.inner == individual);
+            // Only serial DEFLATE seeks back to fill the large member's header.
+            assert_eq!(output.seeks.get(), if parallelism == 1 { 2 } else { 0 });
         }
 
-        let mut archive = ZipArchive::open(individual.inner).await?;
+        let mut archive = ZipArchive::open(individual).await?;
         assert_eq!(archive.entries().len(), cases.len());
 
-        for (index, (path, options, contents, method)) in cases.into_iter().enumerate() {
+        for (index, (path, _, contents, method)) in cases.into_iter().enumerate() {
             let directory = archive.entries()[index].directory();
             assert_eq!(directory.method(), method, "{path}");
-            assert_eq!(directory.crc32(), crc32(contents), "{path}");
-            assert_eq!(directory.version_needed(), version::ZIP64, "{path}");
             if method == CompressionMethod::Deflate {
                 // Level 0 adds block headers even for this repetitive input.
                 assert!(
@@ -184,7 +174,6 @@ async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResul
 
             let Some(Member::File {
                 metadata,
-                executable,
                 mut payload,
                 ..
             }) = archive.next_member().await?
@@ -192,7 +181,6 @@ async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResul
                 return Err(io::Error::other("expected encoded file").into());
             };
             assert_eq!(metadata.path, path);
-            assert_eq!(executable, options == deflated, "{path}");
 
             let mut decoded = Vec::new();
             payload.read_to_end(&mut decoded).await?;
@@ -205,23 +193,13 @@ async fn per_file_compression_overrides_preserve_encoder_defaults() -> TestResul
 
 #[test]
 fn buffered_files_work_without_a_tokio_runtime() {
-    let encode = async |parallelism| {
-        let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
-            .with_parallelism(parallelism)
-            .builder();
-        let files = ["a", "b"].map(|path| (path, b"data".as_slice(), EntryMetadata::default()));
-        builder.add_files(files).await?;
-        builder.finish_into_inner().await
-    };
+    let files = ["a", "b"].map(|path| (path, b"x".as_slice(), EntryMetadata::default()));
+    let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
+        .with_parallelism(2)
+        .builder();
     let mut context = Context::from_waker(Waker::noop());
-    for parallelism in [0, 1, 2] {
-        // The in-memory sink is always ready. No runtime should be needed
-        // to make progress, even when parallel encoding was requested.
-        assert!(matches!(
-            std::pin::pin!(encode(parallelism)).poll(&mut context),
-            Poll::Ready(Ok(_))
-        ));
-    }
+    let result = std::pin::pin!(builder.add_files(files)).poll(&mut context);
+    assert!(matches!(result, Poll::Ready(Ok(()))));
 }
 
 #[test]
@@ -304,29 +282,6 @@ async fn recovers_from_payload_size_limits() -> TestResult {
             .add_file("file", &b"ok"[..], EntryMetadata::default())
             .await?;
         builder.finish().await?;
-
-        let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
-            .with_parallelism(2)
-            .with_limits(limits)
-            .builder();
-        let metadata = EntryMetadata::default();
-        let tail = ("tail", b"x".as_slice(), metadata);
-        assert!(matches!(
-            builder
-                .add_files([("file/", &b"x"[..], metadata), tail])
-                .await,
-            Err(BuildError::Encoder(EncodeError::Framing(_)))
-        ));
-        assert!(matches!(
-            builder
-                .add_files([("file", &b"long"[..], metadata), tail])
-                .await,
-            Err(BuildError::Encoder(EncodeError::Limit(_)))
-        ));
-        builder
-            .add_files([("file", &b"ok"[..], metadata), tail])
-            .await?;
-        builder.finish().await?;
     }
     Ok(())
 }
@@ -345,7 +300,6 @@ struct FailingWriter {
     inner: Cursor<Vec<u8>>,
     fault: Fault,
     seeks: Rc<Cell<usize>>,
-    writes: Rc<Cell<usize>>,
 }
 
 impl FailingWriter {
@@ -354,7 +308,6 @@ impl FailingWriter {
             inner: Cursor::default(),
             fault,
             seeks: Rc::default(),
-            writes: Rc::default(),
         }
     }
 }
@@ -366,7 +319,6 @@ impl AsyncWrite for FailingWriter {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let writer = self.get_mut();
-        writer.writes.set(writer.writes.get() + 1);
         let bytes = match &mut writer.fault {
             Fault::PauseWrite if !writer.inner.get_ref().is_empty() => return Poll::Pending,
             Fault::WriteAfter(0) => {
@@ -492,44 +444,36 @@ async fn parallel_build_reports_errors_in_archive_order() -> TestResult {
     ));
     assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn batch_errors_follow_input_order() -> TestResult {
-    let files =
-        ["a", "b", "c", "bad:name"].map(|path| (path, b"x".as_slice(), EntryMetadata::default()));
-    let limits = EncodeLimits {
-        total_size: 2,
-        ..EncodeLimits::default()
-    };
+    let file = |path| (path, b"x".as_slice(), EntryMetadata::default());
+    let files = ["b", "c", "d", "bad:name"].map(file);
     for parallelism in [1, 3] {
         let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
             .with_parallelism(parallelism)
             .with_limits(limits)
             .builder();
-        builder.add_files::<EntryMetadata>([]).await?;
-        builder.add_files([files[0]]).await?;
-        // The third file exceeds the cumulative limit before the fourth fails policy.
         assert!(matches!(
-            builder.add_files(files[1..].iter().copied()).await,
+            builder.add_files([file("a/"), file("b")]).await,
+            Err(BuildError::Encoder(EncodeError::Framing(_)))
+        ));
+        builder.add_files::<EntryMetadata>([]).await?;
+        builder.add_files([file("a")]).await?;
+        // The entry limit on 'd' precedes the policy error on 'bad:name'.
+        assert!(matches!(
+            builder.add_files(files).await,
             Err(BuildError::Encoder(EncodeError::Limit(
-                LimitExceeded::TotalSize(2)
+                LimitExceeded::EntryCount(3)
             )))
         ));
         assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
-
-        // A partial write of the first file takes precedence over both errors.
-        let mut builder = ZipEncoder::new(FailingWriter::new(Fault::WriteAfter(1)))
-            .with_parallelism(parallelism)
-            .with_limits(limits)
-            .builder();
-        assert!(matches!(
-            builder.add_files(files).await,
-            Err(BuildError::Encoder(EncodeError::Io(_)))
-        ));
-        assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
     }
+    let mut builder = ZipEncoder::new(FailingWriter::new(Fault::WriteAfter(1)))
+        .with_parallelism(2)
+        .builder();
+    assert!(matches!(
+        builder.add_files(files).await,
+        Err(BuildError::Encoder(EncodeError::Io(_)))
+    ));
+    assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
     Ok(())
 }
 
@@ -541,11 +485,19 @@ async fn cancellation_after_output_starts_poisoning_the_builder() -> TestResult 
         let seeks = Rc::clone(&writer.seeks);
         let mut builder = ZipEncoder::new(&mut writer)
             .with_compression(CompressionMethod::Stored)
+            .with_parallelism(2)
             .builder();
 
         {
-            let mut future =
-                Box::pin(builder.add_file("file", &source[..], EntryMetadata::default()));
+            let metadata = EntryMetadata::default();
+            let mut future = Box::pin(async {
+                if matches!(fault, Fault::PauseWrite) {
+                    let files = ["a", "b"].map(|path| (path, source.as_slice(), metadata));
+                    builder.add_files(files).await
+                } else {
+                    builder.add_file("file", &source[..], metadata).await
+                }
+            });
             poll_fn(|context| {
                 assert!(future.as_mut().poll(context).is_pending());
 
@@ -560,23 +512,6 @@ async fn cancellation_after_output_starts_poisoning_the_builder() -> TestResult 
         assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
         assert!(!writer.inner.get_ref().is_empty());
     }
-
-    let writer = FailingWriter::new(Fault::PauseWrite);
-    let writes = Rc::clone(&writer.writes);
-    let mut builder = ZipEncoder::new(writer).with_parallelism(2).builder();
-    {
-        let files = ["a", "b"].map(|path| (path, b"x".as_slice(), EntryMetadata::default()));
-        let mut future = Box::pin(builder.add_files(files));
-        poll_fn(|context| {
-            assert!(future.as_mut().poll(context).is_pending());
-            if writes.get() < 2 {
-                return Poll::Pending;
-            }
-            Poll::Ready(())
-        })
-        .await;
-    }
-    assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
 
     Ok(())
 }

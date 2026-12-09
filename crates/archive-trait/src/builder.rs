@@ -486,11 +486,9 @@ impl<B: ArchiveBuilder> Builder<B> {
             let mut group = files.by_ref().take(FILE_BATCH_ENTRIES);
             let validation: Result<(), BuildError<B::Error>> =
                 group.try_for_each(|(path, bytes, options)| {
-                    let entry = self
-                        .state
-                        .prepare_entry(path, ArchivedEntry::NonDirectory)?;
-                    let reservation = pending.preflight_entry(path, ArchivedEntry::NonDirectory)?;
-                    pending.commit_entry(path, reservation);
+                    let file = ArchivedEntry::NonDirectory;
+                    let entry = self.state.prepare_entry(path, file)?;
+                    pending.commit_entry(path, pending.preflight_entry(path, file)?);
                     reservations.push(entry);
                     batch.push((path, FilePayload::from(bytes), options.into()));
                     Ok(())
@@ -889,40 +887,43 @@ mod tests {
             .await
             .expect("a recoverable failure should not reserve the path");
 
-        builder.backend.fail_next_file = true;
         let paths = (0..=FILE_BATCH_ENTRIES)
-            .map(|index| format!("other/{index}"))
+            .map(|index| format!("dir/{index}"))
             .collect::<Vec<_>>();
         let mut files = paths
             .iter()
             .map(|path| (path.as_str(), b"".as_slice(), EntryMetadata::default()));
+        builder.backend.fail_next_file = true;
         assert!(matches!(
             builder.add_files(&mut files).await,
             Err(BuildError::Encoder(TestError))
         ));
         assert_eq!(files.len(), 1, "lookahead should stop at one group");
         builder
-            .add_file("other", b"".as_slice(), EntryMetadata::default())
+            .add_files([("dir", b"".as_slice(), EntryMetadata::default())])
             .await
-            .expect("a rejected group should not reserve an implicit directory");
+            .expect("a rejected group should leave no implicit directories");
     }
 
     #[tokio::test]
-    async fn collision_at_the_start_of_the_next_group_poisons_the_builder() {
-        let paths = (0..FILE_BATCH_ENTRIES)
-            .map(|index| format!("dir/{index}"))
-            .collect::<Vec<_>>();
-        let files = paths
-            .iter()
-            .map(String::as_str)
-            .chain(["dir"])
-            .map(|path| (path, b"".as_slice(), EntryMetadata::default()));
-        let mut builder = NoopArchiveBuilder::default().builder();
-        assert!(matches!(
-            builder.add_files(files).await,
-            Err(BuildError::PathCollision { path }) if path == "dir"
-        ));
-        assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
+    async fn batches_share_collision_state() {
+        let file = |path| (path, b"".as_slice(), EntryMetadata::default());
+        for (first, second) in [("a", "a"), ("a", "a/b"), ("a/b", "a")] {
+            let mut builder = NoopArchiveBuilder::default().builder();
+            builder
+                .add_files([file("lib/data")])
+                .await
+                .expect("first batch");
+            assert!(matches!(
+                builder.add_files([file("lib")]).await,
+                Err(BuildError::PathCollision { .. })
+            ));
+            assert!(matches!(
+                builder.add_files([file(first), file(second)]).await,
+                Err(BuildError::PathCollision { path }) if path == "a"
+            ));
+            assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
+        }
     }
 
     #[tokio::test]
