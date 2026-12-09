@@ -10,8 +10,9 @@
 //!   uncompressed blocks.
 
 use std::{
+    collections::VecDeque,
     io::{self, SeekFrom},
-    mem,
+    iter, mem,
 };
 
 use archive_trait::{
@@ -19,7 +20,10 @@ use archive_trait::{
 };
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use thiserror::Error;
-use tokio::io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    task::{JoinHandle, spawn_blocking},
+};
 use zip_framing::{
     Budget, BudgetError, CompressionMethod, LimitExceeded, Limits,
     constants::size,
@@ -45,6 +49,18 @@ impl ZipFileOptions {
     pub fn compression(mut self, method: CompressionMethod) -> Self {
         self.compression = Some(method);
         self
+    }
+
+    fn resolve(self, default: CompressionMethod, size: u64) -> (CompressionMethod, EntryKind) {
+        let method = if size == 0 {
+            CompressionMethod::Stored
+        } else {
+            self.compression.unwrap_or(default)
+        };
+        let kind = EntryKind::File {
+            executable: self.metadata.is_executable(),
+        };
+        (method, kind)
     }
 }
 
@@ -109,6 +125,7 @@ pub struct ZipEncoder<W> {
     writer: W,
     method: CompressionMethod,
     deflate_level: Compression,
+    parallelism: usize,
     budget: Budget,
     position: u64,
     count: usize,
@@ -124,6 +141,7 @@ impl<W> ZipEncoder<W> {
             writer,
             method: CompressionMethod::default(),
             deflate_level: Compression::default(),
+            parallelism: 1,
             budget: Budget::new(EncodeLimits::default().budget_limits()),
             position: 0,
             count: 0,
@@ -151,6 +169,16 @@ impl<W> ZipEncoder<W> {
         Ok(self)
     }
 
+    /// Limits concurrent DEFLATE jobs in [`archive_trait::Builder::add_directory_all`].
+    ///
+    /// Encoding is serial by default and when `files` is 0 or 1. For consecutive
+    /// buffered files, the encoder copies each input to Tokio's blocking pool
+    /// and writes the compressed results in traversal order.
+    pub fn with_parallelism(mut self, files: usize) -> Self {
+        self.parallelism = files;
+        self
+    }
+
     /// Sets entry-count, metadata, per-member input, and total input limits.
     pub fn with_limits(mut self, limits: EncodeLimits) -> Self {
         self.budget.set_limits(limits.budget_limits());
@@ -167,13 +195,15 @@ impl<W> ZipEncoder<W> {
 }
 
 impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
-    fn prepare_member<'a>(
-        &self,
+    // Queued members count against the limits before they have offsets.
+    // After reservation, a write failure poisons the builder.
+    fn reserve_member<'a>(
+        &mut self,
         path: &'a str,
         method: CompressionMethod,
         kind: EntryKind,
         size: u64,
-    ) -> Result<(PendingMember<'a>, Budget), EncodeError> {
+    ) -> Result<PendingMember<'a>, EncodeError> {
         let header = PendingMember::new(path, method, kind)?;
         if self.finished {
             return Err(EncodeError::Finished);
@@ -187,7 +217,9 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         pending_budget.charge_member(size)?;
         check_end_metadata(pending_budget)?;
 
-        Ok((header, pending_budget))
+        self.budget = pending_budget;
+        self.count += 1;
+        Ok(header)
     }
 
     async fn add_member(
@@ -197,16 +229,13 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         kind: EntryKind,
         payload: &mut FilePayload<'_>,
     ) -> Result<(), BuildFailure<EncodeError>> {
-        let (header, pending_budget) = self
-            .prepare_member(path, method, kind, payload.size())
+        let header = self
+            .reserve_member(path, method, kind, payload.size())
             .map_err(BuildFailure::recoverable)?;
 
         self.write_member(header, payload)
             .await
-            .map_err(BuildFailure::poisoned)?;
-        self.budget = pending_budget;
-
-        Ok(())
+            .map_err(BuildFailure::poisoned)
     }
 
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
@@ -225,7 +254,6 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         &mut self,
         compressor: &mut Compress,
         mut input: &[u8],
-        finish: bool,
         output: &mut ReadBuf<'_>,
     ) -> Result<(), EncodeError> {
         loop {
@@ -233,33 +261,9 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
                 self.write_bytes(output.filled()).await?;
                 output.clear();
             }
-            let before_input = compressor.total_in();
-            let before_output = compressor.total_out();
-            let status = compressor
-                .compress(
-                    input,
-                    output.initialize_unfilled(),
-                    if finish {
-                        FlushCompress::Finish
-                    } else {
-                        FlushCompress::None
-                    },
-                )
-                .map_err(|_| EncodeError::Compression)?;
-
-            let consumed = (compressor.total_in() - before_input) as usize;
-            let produced = (compressor.total_out() - before_output) as usize;
-            input = &input[consumed..];
-            output.advance(produced);
-
-            if status == Status::StreamEnd || (!finish && input.is_empty()) {
+            if compress_step(compressor, &mut input, output)? {
                 return Ok(());
             }
-
-            if consumed == 0 && produced == 0 {
-                return Err(EncodeError::Compression);
-            }
-
             tokio::task::consume_budget().await;
         }
     }
@@ -303,8 +307,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
             for chunk in chunk.chunks(CHUNK_SIZE) {
                 update_crc(&mut crc, chunk);
                 if let Some(compressor) = &mut compressor {
-                    self.compress_chunk(compressor, chunk, false, &mut output)
-                        .await?;
+                    self.compress_chunk(compressor, chunk, &mut output).await?;
                 } else if stream_stored {
                     self.write_bytes(chunk).await?;
                 } else {
@@ -316,26 +319,19 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         }
 
         if let Some(compressor) = &mut compressor {
-            self.compress_chunk(compressor, &[], true, &mut output)
-                .await?;
+            self.compress_chunk(compressor, &[], &mut output).await?;
         }
 
         // The header is still in the buffer if no chunk has been written.
-        let buffered = self.position == offset;
-        let compressed_size = if buffered {
-            (output.filled().len() - header_size) as u64
+        if self.position == offset {
+            self.write_buffered_member(header, size, crc.sum(), output.filled_mut())
+                .await?;
         } else {
             self.write_bytes(output.filled()).await?;
-            self.position - offset - header_size as u64
-        };
-        let member = header
-            .finish(crc.sum(), compressed_size, size, offset)
-            .map_err(EncodeError::Framing)?;
-
-        if buffered {
-            output.filled_mut()[..header_size].copy_from_slice(&member.local_header());
-            self.write_bytes(output.filled()).await?;
-        } else {
+            let compressed_size = self.position - offset - header_size as u64;
+            let member = header
+                .finish(crc.sum(), compressed_size, size, offset)
+                .map_err(EncodeError::Framing)?;
             // Rewriting the reserved header does not advance the archive's end.
             self.writer
                 .seek(SeekFrom::Start(offset))
@@ -349,12 +345,70 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
                 .seek(SeekFrom::Start(self.position))
                 .await
                 .map_err(EncodeError::Io)?;
+            member.append_central_header(&mut self.directory);
         }
         self.buffer = buffer;
-        member.append_central_header(&mut self.directory);
-        self.count += 1;
 
         Ok(())
+    }
+
+    async fn write_buffered_member(
+        &mut self,
+        header: PendingMember<'_>,
+        size: u64,
+        crc: u32,
+        bytes: &mut [u8],
+    ) -> Result<(), EncodeError> {
+        let header_size = header.local_header_size();
+        let member = header.finish(crc, (bytes.len() - header_size) as u64, size, self.position)?;
+        bytes[..header_size].copy_from_slice(&member.local_header());
+        self.write_bytes(bytes).await?;
+        member.append_central_header(&mut self.directory);
+        Ok(())
+    }
+
+    async fn write_parallel(
+        &mut self,
+        files: &mut [(&str, FilePayload<'_>, ZipFileOptions)],
+    ) -> Result<(), BuildError<EncodeError>> {
+        let mut pending = VecDeque::new();
+        let mut files = files.iter_mut();
+        let mut validation = Ok(());
+        loop {
+            while pending.len() < self.parallelism
+                && validation.is_ok()
+                && let Some((path, payload, options)) = files.next()
+            {
+                let size = payload.size();
+                let (method, kind) = options.resolve(self.method, size);
+                let header = match self.reserve_member(path, method, kind, size) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        // Earlier writes must finish and their errors take precedence.
+                        validation = Err(error.into());
+                        break;
+                    }
+                };
+                let mut data = Vec::new();
+                while let Some(chunk) = payload.next_chunk().await? {
+                    data.extend_from_slice(chunk);
+                }
+                let task = (!data.is_empty()).then(|| {
+                    DeflateTask::start(data, header.local_header_size(), self.deflate_level)
+                });
+                pending.push_back((header, size, task));
+            }
+
+            let Some((header, size, task)) = pending.pop_front() else {
+                return validation;
+            };
+            let (crc, mut bytes) = match task {
+                Some(mut task) => (&mut task.0).await??,
+                None => (0, vec![0; header.local_header_size()]),
+            };
+            self.write_buffered_member(header, size, crc, &mut bytes)
+                .await?;
+        }
     }
 
     fn prepare_end(&self) -> Result<(Vec<u8>, u64), EncodeError> {
@@ -401,26 +455,26 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
             .map_err(BuildFailure::poisoned)
     }
 
-    async fn write_file_member(
+    async fn write_file_members(
         &mut self,
-        path: &str,
-        payload: &mut FilePayload<'_>,
-        options: Self::FileOptions,
+        files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
     ) -> Result<(), BuildFailure<Self::Error>> {
-        let method = if payload.size() == 0 {
-            CompressionMethod::Stored
-        } else {
-            options.compression.unwrap_or(self.method)
-        };
-        self.add_member(
-            path,
-            method,
-            EntryKind::File {
-                executable: options.metadata.is_executable(),
-            },
-            payload,
-        )
-        .await
+        if self.parallelism > 1
+            && files.len() > 1
+            && files.iter().all(|(_, _, options)| {
+                options.compression.unwrap_or(self.method) == CompressionMethod::Deflate
+            })
+        {
+            return self
+                .write_parallel(files)
+                .await
+                .map_err(BuildFailure::poisoned);
+        }
+        for (path, payload, options) in files {
+            let (method, kind) = options.resolve(self.method, payload.size());
+            self.add_member(path, method, kind, payload).await?;
+        }
+        Ok(())
     }
 
     async fn write_directory_member(
@@ -459,6 +513,82 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
             &mut FilePayload::from(target.as_bytes()),
         )
         .await
+    }
+}
+
+/// Returns true when the input is consumed or the final flush completes.
+/// Pass an empty slice to flush.
+fn compress_step(
+    compressor: &mut Compress,
+    input: &mut &[u8],
+    output: &mut ReadBuf<'_>,
+) -> Result<bool, EncodeError> {
+    let finish = input.is_empty();
+    let before_input = compressor.total_in();
+    let before_output = compressor.total_out();
+    let status = compressor
+        .compress(
+            input,
+            output.initialize_unfilled(),
+            if finish {
+                FlushCompress::Finish
+            } else {
+                FlushCompress::None
+            },
+        )
+        .map_err(|_| EncodeError::Compression)?;
+
+    let consumed = (compressor.total_in() - before_input) as usize;
+    let produced = (compressor.total_out() - before_output) as usize;
+    *input = &input[consumed..];
+    output.advance(produced);
+
+    if status == Status::StreamEnd || (!finish && input.is_empty()) {
+        return Ok(true);
+    }
+
+    if consumed == 0 && produced == 0 {
+        return Err(EncodeError::Compression);
+    }
+
+    Ok(false)
+}
+
+struct DeflateTask(JoinHandle<Result<(u32, Vec<u8>), EncodeError>>);
+
+impl DeflateTask {
+    fn start(data: Vec<u8>, header_size: usize, level: Compression) -> Self {
+        Self(spawn_blocking(move || {
+            let mut crc = Crc::new();
+            let mut compressor = Compress::new(level, false);
+            // Keep the same chunk boundaries as serial encoding. At level 0
+            // the size of the output buffer affects DEFLATE block lengths.
+            let mut bytes = vec![0; CHUNK_SIZE];
+            let mut used = header_size;
+            for mut input in data.chunks(CHUNK_SIZE).chain(iter::once(&[][..])) {
+                update_crc(&mut crc, input);
+                loop {
+                    if used == bytes.len() {
+                        bytes.resize(used + CHUNK_SIZE, 0);
+                    }
+                    let mut output = ReadBuf::new(&mut bytes[used..]);
+                    let done = compress_step(&mut compressor, &mut input, &mut output)?;
+                    used += output.filled().len();
+                    if done {
+                        break;
+                    }
+                }
+            }
+            bytes.truncate(used);
+            Ok((crc.sum(), bytes))
+        }))
+    }
+}
+
+impl Drop for DeflateTask {
+    fn drop(&mut self) {
+        // Only queued jobs can be aborted. Running jobs can't access the writer.
+        self.0.abort();
     }
 }
 

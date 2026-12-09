@@ -87,26 +87,26 @@ impl<W: AsyncWrite + Unpin> ArchiveBuilder for TarEncoder<W> {
         self.write_bytes(end_marker_bytes()).await
     }
 
-    async fn write_file_member(
+    async fn write_file_members(
         &mut self,
-        path: &str,
-        payload: &mut FilePayload<'_>,
-        metadata: Self::FileOptions,
+        files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
     ) -> Result<(), BuildFailure<Self::Error>> {
-        self.write_member(PaxMember {
-            path,
-            kind: UstarKind::Regular,
-            size: payload.size(),
-            link_path: None,
-            executable: metadata.is_executable(),
-        })
-        .await?;
-        while let Some(chunk) = payload.next_chunk().await.map_err(BuildFailure::poisoned)? {
-            self.write_bytes(chunk).await?;
-        }
-        let padding = payload_padding(payload.size());
-        if !padding.is_empty() {
-            self.write_bytes(padding).await?;
+        for (path, payload, metadata) in files {
+            self.write_member(PaxMember {
+                path,
+                kind: UstarKind::Regular,
+                size: payload.size(),
+                link_path: None,
+                executable: metadata.is_executable(),
+            })
+            .await?;
+            while let Some(chunk) = payload.next_chunk().await.map_err(BuildFailure::poisoned)? {
+                self.write_bytes(chunk).await?;
+            }
+            let padding = payload_padding(payload.size());
+            if !padding.is_empty() {
+                self.write_bytes(padding).await?;
+            }
         }
         Ok(())
     }
