@@ -15,14 +15,14 @@ edition = "2024"
 repository = "https://github.com/astral-sh/astral-codec"
 authors = ["William Woodruff <william@astral.sh>"]
 license = "MIT OR Apache-2.0"
-version = "0.0.20"
+version = "0.0.21"
 
 [workspace.dependencies]
-archive-trait = { path = "crates/archive-trait", version = "0.0.20", default-features = false }
-tar-codec = { path = "crates/tar-codec", version = "0.0.20", default-features = false }
-tar-framing = { path = "crates/tar-framing", version = "0.0.20" }
-zip-framing = { path = "crates/zip-framing", version = "0.0.20" }
-zip-codec = { path = "crates/zip-codec", version = "0.0.20" }
+archive-trait = { path = "crates/archive-trait", version = "0.0.21", default-features = false }
+tar-codec = { path = "crates/tar-codec", version = "0.0.21", default-features = false }
+tar-framing = { path = "crates/tar-framing", version = "0.0.21" }
+zip-framing = { path = "crates/zip-framing", version = "0.0.21" }
+zip-codec = { path = "crates/zip-codec", version = "0.0.21" }
 
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 astral_async_zip = { version = "0.0.24", default-features = false, features = ["deflate", "tokio"] }
