@@ -110,14 +110,15 @@ async fn write_directory_entries<B: ArchiveBuilder>(
         .map_err(SourceError::into_build_error)
         .map_err(BuildFailure::recoverable)?
     {
-        // Wrap the read result in Ok so a read error can't cancel the current write.
         let spare = mem::take(&mut traversal.source_buffer);
-        (next, ()) = tokio::try_join!(
-            biased;
-            async { Ok(prepare_directory_entries(entries, &mut remaining, spare).await) },
+        let (read, write) = tokio::join!(
+            prepare_directory_entries(entries, &mut remaining, spare),
             write_prepared_directory_entries(builder, prepared, &mut buffer, traversal),
-        )?;
+        );
         traversal.source_buffer = buffer;
+        // Report errors in traversal order, even if the next read failed first.
+        write?;
+        next = read;
     }
     Ok(())
 }
