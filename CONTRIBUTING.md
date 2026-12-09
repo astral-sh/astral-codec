@@ -72,7 +72,7 @@ cargo bench -p tar-framing --bench framing --locked
 The `tar-codec` comparison target measures recursive directory encoding and
 USTAR extraction across `tar-codec`, `tar`, and `astral-tokio-tar`.
 
-The ZIP CodSpeed targets use in-memory ZIP64 archives:
+The ZIP simulation benchmarks use in-memory ZIP64 archives:
 
 - `zip-framing --bench framing`: header serialization, directory indexing, and
   uncached local-record validation.
@@ -123,10 +123,9 @@ changes in pull requests and pushes to `main`, and supports manual runs:
 Simulation estimates CPU cost, not elapsed time; compare results within the same
 mode.
 
-By default, the workflow runs all framing and ZIP codec cases and only
-`tar-codec` in the tar comparison. Add the `benchmarks:compare` PR label or
-enable **Compare tar implementations** in a manual run to include `tar` and
-`astral-tokio-tar`.
+The tar comparison runs only `tar-codec` by default. To include `tar` and
+`astral-tokio-tar`, add the `benchmarks:compare` PR label or enable
+**Compare tar implementations** in a manual run.
 
 Build and check all instrumented benchmarks locally with:
 
@@ -135,10 +134,12 @@ uv run --only-dev --locked cargo codspeed build -p tar-framing --bench framing -
 uv run --only-dev --locked cargo codspeed build -p zip-framing --bench framing --locked -m simulation
 uv run --only-dev --locked cargo codspeed build -p zip-codec --bench codec --locked -m simulation --features bench-allocator
 uv run --only-dev --locked cargo codspeed build -p tar-codec --bench comparison --locked -m walltime
+uv run --only-dev --locked cargo codspeed build -p zip-codec --bench wheel_corpus --locked -m walltime
 uv run --only-dev --locked cargo codspeed run -p tar-framing --bench framing -m simulation
 uv run --only-dev --locked cargo codspeed run -p zip-framing --bench framing -m simulation
 uv run --only-dev --locked cargo codspeed run -p zip-codec --bench codec -m simulation
 uv run --only-dev --locked cargo codspeed run -p tar-codec --bench comparison -m walltime
+uv run --only-dev --locked cargo codspeed run -p zip-codec --bench wheel_corpus -m walltime -- _file_backed
 ```
 
 To select only our implementation in the tar comparison target, use:
