@@ -26,6 +26,8 @@ use crate::{
 };
 
 const FILE_PAYLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+// Bound validation lookahead even when the caller supplies a lazy iterator.
+const FILE_BATCH_ENTRIES: usize = 256;
 
 /// Minimal regular-file metadata accepted by [`Builder`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -112,7 +114,7 @@ impl BuilderState {
 
     fn prepare_entry<'a, E>(
         &self,
-        path: &'a impl AsRef<Path>,
+        path: &'a (impl AsRef<Path> + ?Sized),
         entry: ArchivedEntry,
     ) -> Result<(&'a str, EntryReservation), BuildError<E>> {
         self.ensure_active()?;
@@ -374,10 +376,11 @@ pub trait ArchiveBuilder: Sized {
     /// Writes any format-specific archive terminator or index.
     async fn finish_archive(&mut self) -> Result<(), BuildFailure<Self::Error>>;
 
-    /// Writes files in order. Read each [`FilePayload`] to completion with
-    /// [`FilePayload::next_chunk`].
+    /// Writes files in order. Read each [`FilePayload`] in place to completion
+    /// with [`FilePayload::next_chunk`], including empty files. The builder uses
+    /// this progress to detect failures after earlier members were written.
     ///
-    /// Only consecutive files buffered during directory traversal are grouped.
+    /// Groups contain buffered files from [`Builder::add_files`] or directory traversal.
     /// [`Builder::add_file`] and streamed files always pass a single member.
     async fn write_file_members(
         &mut self,
@@ -454,6 +457,67 @@ impl<B: ArchiveBuilder> Builder<B> {
 
         self.state.entries.commit_entry(path, reservation);
         Ok(())
+    }
+
+    /// Adds buffered files in input order. Each item supplies an archive path,
+    /// uncompressed bytes, and either [`EntryMetadata`] or [`ArchiveBuilder::FileOptions`].
+    /// Use [`Self::add_file`] for a streamed payload.
+    ///
+    /// The builder validates and writes bounded groups of files. The first
+    /// error in input order wins, and earlier files may already have been
+    /// written. Rejecting the first path leaves the builder usable. An error
+    /// after output begins or cancellation during a write poisons the builder.
+    pub async fn add_files<'a, O>(
+        &mut self,
+        files: impl IntoIterator<Item = (&'a str, &'a [u8], O)>,
+    ) -> Result<(), BuildError<B::Error>>
+    where
+        O: Into<B::FileOptions>,
+    {
+        self.state.ensure_active()?;
+        let mut files = files.into_iter();
+        let mut batch = Vec::new();
+        let mut reservations = Vec::new();
+        let mut emitted = false;
+        loop {
+            // Check against both earlier calls and this group. Keep the archive
+            // index unchanged until the backend accepts the group.
+            let mut pending = BuildEntries::new();
+            let mut group = files.by_ref().take(FILE_BATCH_ENTRIES);
+            let validation: Result<(), BuildError<B::Error>> =
+                group.try_for_each(|(path, bytes, options)| {
+                    let file = ArchivedEntry::NonDirectory;
+                    let entry = self.state.prepare_entry(path, file)?;
+                    pending.commit_entry(path, pending.preflight_entry(path, file)?);
+                    reservations.push(entry);
+                    batch.push((path, FilePayload::from(bytes), options.into()));
+                    Ok(())
+                });
+            drop(pending);
+
+            // Finish the valid prefix before reporting a later path error.
+            let write = if batch.is_empty() {
+                Ok(())
+            } else {
+                self.state.begin_write();
+                let result = self.backend.write_file_members(&mut batch).await;
+                // A recoverable failure on a later file may follow a complete
+                // first member, even when that member's payload was empty.
+                emitted |= result.is_ok() || batch.iter().any(|(_, payload, _)| payload.started);
+                result
+            };
+            self.state.complete_write(
+                write.and(validation.map_err(BuildFailure::recoverable)),
+                emitted,
+            )?;
+            for (path, reservation) in reservations.drain(..) {
+                self.state.entries.commit_entry(path, reservation);
+            }
+            if batch.len() < FILE_BATCH_ENTRIES {
+                return Ok(());
+            }
+            batch.clear();
+        }
     }
 
     /// Adds one directory member without reading from the filesystem.
@@ -822,6 +886,44 @@ mod tests {
             .add_file("parent/file", b"".as_slice(), EntryMetadata::default())
             .await
             .expect("a recoverable failure should not reserve the path");
+
+        let paths = (0..=FILE_BATCH_ENTRIES)
+            .map(|index| format!("dir/{index}"))
+            .collect::<Vec<_>>();
+        let mut files = paths
+            .iter()
+            .map(|path| (path.as_str(), b"".as_slice(), EntryMetadata::default()));
+        builder.backend.fail_next_file = true;
+        assert!(matches!(
+            builder.add_files(&mut files).await,
+            Err(BuildError::Encoder(TestError))
+        ));
+        assert_eq!(files.len(), 1, "lookahead should stop at one group");
+        builder
+            .add_files([("dir", b"".as_slice(), EntryMetadata::default())])
+            .await
+            .expect("a rejected group should leave no implicit directories");
+    }
+
+    #[tokio::test]
+    async fn batches_share_collision_state() {
+        let file = |path| (path, b"".as_slice(), EntryMetadata::default());
+        for (first, second) in [("a", "a"), ("a", "a/b"), ("a/b", "a")] {
+            let mut builder = NoopArchiveBuilder::default().builder();
+            builder
+                .add_files([file("lib/data")])
+                .await
+                .expect("first batch");
+            assert!(matches!(
+                builder.add_files([file("lib")]).await,
+                Err(BuildError::PathCollision { .. })
+            ));
+            assert!(matches!(
+                builder.add_files([file(first), file(second)]).await,
+                Err(BuildError::PathCollision { path }) if path == "a"
+            ));
+            assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
+        }
     }
 
     #[tokio::test]
