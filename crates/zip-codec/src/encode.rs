@@ -9,7 +9,10 @@
 //!   verbatim, and the default DEFLATE encoder can also preserve those bytes in
 //!   uncompressed blocks.
 
-use std::io::{self, SeekFrom};
+use std::{
+    io::{self, SeekFrom},
+    mem,
+};
 
 use archive_trait::{
     ArchiveBuilder, BuildError, EntryMetadata, FilePayload, builder::BuildFailure,
@@ -17,7 +20,7 @@ use archive_trait::{
 use crc32fast::Hasher;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use thiserror::Error;
-use tokio::io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zip_framing::{
     Budget, BudgetError, CompressionMethod, LimitExceeded, Limits,
     constants::size,
@@ -101,9 +104,8 @@ impl EncodeLimits {
 
 /// A streaming UTF-8 ZIP64 writer for [`ArchiveBuilder::builder`].
 ///
-/// The output must be empty and positioned at byte zero. After writing each
-/// payload, the encoder seeks back and overwrites its local header. Append mode
-/// (`O_APPEND`) is unsupported because writes always go to the end of the file.
+/// The output must be empty and positioned at byte zero. The encoder may seek
+/// back to overwrite a local header, so append mode (`O_APPEND`) is unsupported.
 pub struct ZipEncoder<W> {
     writer: W,
     method: CompressionMethod,
@@ -111,6 +113,7 @@ pub struct ZipEncoder<W> {
     position: u64,
     count: usize,
     directory: Vec<u8>,
+    buffer: Vec<u8>,
     finished: bool,
 }
 
@@ -124,6 +127,7 @@ impl<W> ZipEncoder<W> {
             position: 0,
             count: 0,
             directory: Vec::new(),
+            buffer: Vec::new(),
             finished: false,
         }
     }
@@ -211,15 +215,19 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
         compressor: &mut Compress,
         mut input: &[u8],
         finish: bool,
-        output: &mut [u8],
+        output: &mut ReadBuf<'_>,
     ) -> Result<(), EncodeError> {
         loop {
+            if output.remaining() == 0 {
+                self.write_bytes(output.filled()).await?;
+                output.clear();
+            }
             let before_input = compressor.total_in();
             let before_output = compressor.total_out();
             let status = compressor
                 .compress(
                     input,
-                    output,
+                    output.initialize_unfilled(),
                     if finish {
                         FlushCompress::Finish
                     } else {
@@ -231,7 +239,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
             let consumed = (compressor.total_in() - before_input) as usize;
             let produced = (compressor.total_out() - before_output) as usize;
             input = &input[consumed..];
-            self.write_bytes(&output[..produced]).await?;
+            output.advance(produced);
 
             if status == Status::StreamEnd || (!finish && input.is_empty()) {
                 return Ok(());
@@ -252,21 +260,33 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
     ) -> Result<(), BuildError<EncodeError>> {
         let size = payload.size();
         let offset = self.position;
-        self.write_bytes(&vec![0; header.local_header_size()])
-            .await?;
-
-        let start = self.position;
+        let header_size = header.local_header_size();
         let mut crc = Hasher::new();
         let mut compressor = match header.method() {
             CompressionMethod::Stored => None,
             CompressionMethod::Deflate => Some(Compress::new(Compression::default(), false)),
             _ => return Err(EncodeError::Compression.into()),
         };
-        let mut output = if compressor.is_some() {
-            vec![0; CHUNK_SIZE]
+        let mut buffer = mem::take(&mut self.buffer);
+        let stream_stored = compressor.is_none() && size > (CHUNK_SIZE - header_size) as u64;
+        let capacity = if compressor.is_some() {
+            CHUNK_SIZE
+        } else if stream_stored {
+            header_size
         } else {
-            Vec::new()
+            header_size + size as usize
         };
+        if buffer.len() < capacity {
+            buffer.resize(capacity, 0);
+        }
+        let mut output = ReadBuf::new(&mut buffer[..capacity]);
+        output.advance(header_size);
+        output.filled_mut().fill(0);
+
+        if stream_stored {
+            self.write_bytes(output.filled()).await?;
+            output.clear();
+        }
 
         while let Some(chunk) = payload.next_chunk().await? {
             for chunk in chunk.chunks(CHUNK_SIZE) {
@@ -274,8 +294,10 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
                 if let Some(compressor) = &mut compressor {
                     self.compress_chunk(compressor, chunk, false, &mut output)
                         .await?;
-                } else {
+                } else if stream_stored {
                     self.write_bytes(chunk).await?;
+                } else {
+                    output.put_slice(chunk);
                 }
 
                 tokio::task::consume_budget().await;
@@ -287,24 +309,37 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
                 .await?;
         }
 
+        // The header is still in the buffer if no chunk has been written.
+        let buffered = self.position == offset;
+        let compressed_size = if buffered {
+            (output.filled().len() - header_size) as u64
+        } else {
+            self.write_bytes(output.filled()).await?;
+            self.position - offset - header_size as u64
+        };
         let member = header
-            .finish(crc.finalize(), self.position - start, size, offset)
+            .finish(crc.finalize(), compressed_size, size, offset)
             .map_err(EncodeError::Framing)?;
 
-        // Rewriting the reserved header does not advance the archive's end.
-        self.writer
-            .seek(SeekFrom::Start(offset))
-            .await
-            .map_err(EncodeError::Io)?;
-        self.writer
-            .write_all(&member.local_header())
-            .await
-            .map_err(EncodeError::Io)?;
-        self.writer
-            .seek(SeekFrom::Start(self.position))
-            .await
-            .map_err(EncodeError::Io)?;
-
+        if buffered {
+            output.filled_mut()[..header_size].copy_from_slice(&member.local_header());
+            self.write_bytes(output.filled()).await?;
+        } else {
+            // Rewriting the reserved header does not advance the archive's end.
+            self.writer
+                .seek(SeekFrom::Start(offset))
+                .await
+                .map_err(EncodeError::Io)?;
+            self.writer
+                .write_all(&member.local_header())
+                .await
+                .map_err(EncodeError::Io)?;
+            self.writer
+                .seek(SeekFrom::Start(self.position))
+                .await
+                .map_err(EncodeError::Io)?;
+        }
+        self.buffer = buffer;
         member.append_central_header(&mut self.directory);
         self.count += 1;
 

@@ -42,24 +42,41 @@ fn source_bytes(length: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn streams_stored_and_deflate_payloads_with_matching_zip64_records() -> TestResult {
+    let path = "directory/café";
     for method in [CompressionMethod::Stored, CompressionMethod::Deflate] {
-        for length in [0, 1, 131_089, 2 * 1024 * 1024 + 3] {
-            let source = source_bytes(length);
-            let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
+        let header = PendingMember::new(path, method, EntryKind::File { executable: true })?;
+        let capacity = 64 * 1024 - header.local_header_size();
+        for source in [
+            source_bytes(0),
+            source_bytes(1),
+            source_bytes(capacity),
+            source_bytes(capacity + 1),
+            vec![0; 131_089],
+            source_bytes(131_089),
+            source_bytes(2 * 1024 * 1024 + 3),
+        ] {
+            let mut builder = ZipEncoder::new(FailingWriter::new(Fault::None))
                 .with_compression(method)
                 .builder();
             builder.add_directory("directory").await?;
             builder
                 .add_file(
-                    "directory/café",
+                    path,
                     FilePayload::new(source.len() as u64, Cursor::new(&source)),
                     EntryMetadata::default().executable(true),
                 )
                 .await?;
             let output = builder.finish_into_inner().await?.into_inner();
 
-            let mut archive = ZipArchive::open(output).await?;
+            let mut archive = ZipArchive::open(output.inner).await?;
             assert_eq!(archive.entries().len(), 2);
+            let compressed = archive.entries()[1].directory().compressed_size();
+            let seeks = if compressed <= capacity as u64 { 0 } else { 2 };
+            assert_eq!(
+                output.seeks.get(),
+                seeks,
+                "{method:?}, compressed={compressed}"
+            );
             assert!(matches!(
                 archive.next_member().await?,
                 Some(Member::Directory { .. })
@@ -75,7 +92,7 @@ async fn streams_stored_and_deflate_payloads_with_matching_zip64_records() -> Te
                 return Err(io::Error::other("expected encoded file").into());
             };
 
-            assert_eq!(metadata.path, "directory/café");
+            assert_eq!(metadata.path, path);
             assert_eq!(size, source.len() as u64);
             assert!(executable);
 
@@ -86,7 +103,7 @@ async fn streams_stored_and_deflate_payloads_with_matching_zip64_records() -> Te
                 decoded.extend_from_slice(&chunk);
             }
 
-            assert_eq!(decoded, source, "{method:?}, length={length}");
+            assert_eq!(decoded, source, "{method:?}, length={}", source.len());
             assert!(archive.next_member().await?.is_none());
         }
     }
@@ -225,6 +242,7 @@ async fn recovers_from_payload_size_limits() -> TestResult {
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    None,
     WriteAfter(usize),
     Seek(usize),
     Flush,
@@ -302,17 +320,22 @@ impl AsyncSeek for FailingWriter {
 
 #[tokio::test]
 async fn output_and_short_source_errors_poison_builders() -> TestResult {
-    for fault in [
-        Fault::WriteAfter(0),
-        Fault::WriteAfter(1),
-        Fault::WriteAfter(55),
-        Fault::WriteAfter(80),
-        Fault::Seek(1),
-        Fault::Seek(2),
+    let buffered = b"payload".as_slice();
+    let streamed = vec![0; 64 * 1024];
+    for (source, fault) in [
+        (buffered, Fault::WriteAfter(0)),
+        (buffered, Fault::WriteAfter(1)),
+        (buffered, Fault::WriteAfter(55)),
+        // Fail partway through rewriting the local header.
+        (&streamed[..], Fault::WriteAfter(streamed.len() + 80)),
+        (&streamed[..], Fault::Seek(1)),
+        (&streamed[..], Fault::Seek(2)),
     ] {
-        let mut builder = ZipEncoder::new(FailingWriter::new(fault)).builder();
+        let mut builder = ZipEncoder::new(FailingWriter::new(fault))
+            .with_compression(CompressionMethod::Stored)
+            .builder();
         let result = builder
-            .add_file("file", &b"payload"[..], EntryMetadata::default())
+            .add_file("file", source, EntryMetadata::default())
             .await;
         assert!(result.is_err(), "{fault:?}");
         assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
@@ -341,14 +364,17 @@ async fn output_and_short_source_errors_poison_builders() -> TestResult {
 
 #[tokio::test]
 async fn cancellation_after_output_starts_poisoning_the_builder() -> TestResult {
+    let source = vec![0; 64 * 1024];
     for fault in [Fault::PauseWrite, Fault::PauseSeek(1), Fault::PauseSeek(2)] {
         let mut writer = FailingWriter::new(fault);
         let seeks = Rc::clone(&writer.seeks);
-        let mut builder = ZipEncoder::new(&mut writer).builder();
+        let mut builder = ZipEncoder::new(&mut writer)
+            .with_compression(CompressionMethod::Stored)
+            .builder();
 
         {
             let mut future =
-                Box::pin(builder.add_file("file", &b"payload"[..], EntryMetadata::default()));
+                Box::pin(builder.add_file("file", &source[..], EntryMetadata::default()));
             poll_fn(|context| {
                 assert!(future.as_mut().poll(context).is_pending());
 
