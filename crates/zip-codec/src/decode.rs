@@ -250,6 +250,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> DecoderState<R> {
         let metadata = MemberMetadata {
             path: directory.path().to_owned(),
             position: directory.position(),
+            format: (),
         };
         let size = directory.size();
 
@@ -349,6 +350,10 @@ impl<R: AsyncRead + AsyncSeek + Unpin> DecoderState<R> {
 
 impl<R: AsyncRead + AsyncSeek + Unpin> Archive for ZipArchive<R> {
     type Error = DecodeError;
+    type Metadata<'a>
+        = ()
+    where
+        Self: 'a;
     type Payload<'a>
         = ZipMemberPayload<'a, R>
     where
