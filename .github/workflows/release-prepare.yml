@@ -37,7 +37,7 @@ jobs:
           VERSION: ${{ inputs.version }}
 
       - name: Create or update pull request
-        uses: astral-sh/github-actions/create-release-pr@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+        uses: astral-sh/github-actions/create-release-pr@1a088778ee5c2ece6b042d5e9144318b9713de46 # 2026.12.04.0
         with:
           version: ${{ inputs.version }}
           tag-prefix: v
