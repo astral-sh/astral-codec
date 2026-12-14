@@ -11,10 +11,18 @@ use std::{
 };
 
 #[cfg(unix)]
-use tar_codec::builder::{BuilderPolicy, SymlinkPolicy};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+#[cfg(unix)]
+use tar::Archive as SyncTarArchive;
 use tar_codec::{
     Archive as _, ArchiveBuilder as _, BuildError, EncodeError, EntryMetadata, TarArchive,
     TarEncoder, extract::ExtractPolicy,
+};
+#[cfg(unix)]
+use tar_codec::{
+    FilePayload, TarFileOptions,
+    builder::{BuilderPolicy, SymlinkPolicy},
 };
 use tar_framing::{
     UstarKind,
@@ -201,6 +209,63 @@ async fn manual_entries_are_pax_framed_padded_terminated_and_extractable() {
                 & 0o111,
             0
         );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_files_can_opt_in_to_preserving_unix_metadata() {
+    let source = tempfile::tempfile().expect("source file should be created");
+    source
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .expect("source file permissions should be set");
+    source
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .expect("source modification time should be set");
+    let metadata = source
+        .metadata()
+        .expect("source metadata should be readable");
+    let options =
+        TarFileOptions::preserve_metadata(&metadata).expect("source metadata should be supported");
+    let source = FilePayload::from_file(File::from_std(source))
+        .await
+        .expect("source payload should open");
+
+    let mut encoder = TarEncoder::new(Vec::new()).builder();
+    encoder
+        .add_file("preserved", source, options)
+        .await
+        .expect("file with preserved metadata should be added");
+    encoder
+        .add_file("default", b"".as_slice(), EntryMetadata::default())
+        .await
+        .expect("file with default metadata should be added");
+    let bytes = encoder
+        .finish_into_inner()
+        .await
+        .expect("archive should finish")
+        .into_inner();
+
+    let mut archive = SyncTarArchive::new(bytes.as_slice());
+    let mut entries = archive.entries().expect("archive should be readable");
+    for (mode, uid, gid, mtime) in [
+        (
+            0o600,
+            u64::from(metadata.uid()),
+            u64::from(metadata.gid()),
+            1_700_000_000,
+        ),
+        (0o644, 0, 0, 0),
+    ] {
+        let entry = entries
+            .next()
+            .expect("archive entry should be present")
+            .expect("archive entry should be readable");
+        let header = entry.header();
+        assert_eq!(header.mode().expect("valid mode"), mode);
+        assert_eq!(header.uid().expect("valid UID"), uid);
+        assert_eq!(header.gid().expect("valid GID"), gid);
+        assert_eq!(header.mtime().expect("valid mtime"), mtime);
     }
 }
 
