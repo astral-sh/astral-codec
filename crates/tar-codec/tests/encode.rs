@@ -13,13 +13,12 @@ use std::{
 #[cfg(unix)]
 use tar_codec::builder::{BuilderPolicy, SymlinkPolicy};
 use tar_codec::{
-    Archive as _, ArchiveBuilder as _, BuildError, EncodeError, EntryMetadata, TarArchive,
-    TarEncoder, extract::ExtractPolicy,
+    Archive as _, ArchiveBuilder as _, BuildError, EncodeError, EntryMetadata, FramingWriteError,
+    TarArchive, TarEncoder, extract::ExtractPolicy,
 };
 use tar_framing::{
     UstarKind,
     logical::{MemberExtensions, TarReader},
-    write::FramingWriteError,
 };
 use tempfile::tempdir;
 use tokio::{

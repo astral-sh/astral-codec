@@ -13,10 +13,10 @@ use support::{
     ArchiveBuilder, ArchiveFormat, header, pax_record, set_ustar_path, single_pax_member,
 };
 use tar_codec::{
-    Archive as _, DecodeError, ExtractError, ExtractPolicyViolation, TarArchive,
-    extract::ExtractPolicy,
+    Archive as _, DecodeError, ExtractError, ExtractPolicyViolation, FrameError, FrameErrorInner,
+    TarArchive, extract::ExtractPolicy,
 };
-use tar_framing::{FrameError, FrameErrorInner, PaxKeyword, UstarKind};
+use tar_framing::{PaxKeyword, UstarKind};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _, duplex},

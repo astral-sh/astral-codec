@@ -16,7 +16,7 @@ use archive_trait::{
     SpecialKind,
 };
 use tar_framing::{
-    FrameError, PaxExtension, PaxKeyword, PaxKind, PaxRecord, PaxValue, StreamPolicy, UstarKind,
+    PaxExtension, PaxKeyword, PaxKind, PaxRecord, PaxValue, StreamPolicy, UstarKind,
     logical::{MemberExtensions, MemberFrame, MemberPayload as FramingMemberPayload, TarReader},
 };
 use thiserror::Error;
@@ -24,7 +24,7 @@ use tokio::io::AsyncRead;
 
 pub use tar_framing::{
     DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE, DEFAULT_MAX_GNU_EXTENSION_SIZE,
-    DEFAULT_MAX_PAX_EXTENSION_SIZE, TrailingDataPolicy,
+    DEFAULT_MAX_PAX_EXTENSION_SIZE, FrameError, FrameErrorInner, TrailingDataPolicy,
 };
 
 /// This type reads one structurally valid pax or GNU tar archive in one pass.
