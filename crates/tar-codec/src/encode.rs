@@ -13,12 +13,12 @@ use archive_trait::{
 };
 use tar_framing::{
     UstarKind,
-    write::{
-        FramingWriteError, PaxMember, end_marker_bytes, frame_pax_member_into, payload_padding,
-    },
+    write::{PaxMember, end_marker_bytes, frame_pax_member_into, payload_padding},
 };
 use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+pub use tar_framing::write::FramingWriteError;
 
 /// A pure-pax format writer for use with [`ArchiveBuilder::builder`].
 pub struct TarEncoder<W> {
