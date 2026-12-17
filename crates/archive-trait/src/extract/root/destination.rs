@@ -11,10 +11,13 @@ use std::{
 
 use cap_std::fs::Dir;
 
-use super::{FileOpenMode, buffered::create_parent, open_destination};
+use super::{FileOpenMode, buffered::create_parent, leaf_name, open_destination};
 use crate::{
     ExtractError, MemberMetadata,
-    extract::{ExtractPolicy, path::decode_member_path},
+    extract::{
+        ExtractPolicy,
+        path::{NormalizedPath, decode_member_path},
+    },
 };
 
 /// A destination for extracting regular files and directories in any order.
@@ -31,7 +34,7 @@ use crate::{
 pub struct Destination {
     root: Arc<Dir>,
     // Paths only gain entries. A verified directory stays valid for all workers.
-    directories: Mutex<VecDeque<(Box<str>, Arc<Dir>)>>,
+    directories: Mutex<VecDeque<(NormalizedPath, Arc<Dir>)>>,
 }
 
 impl Destination {
@@ -59,13 +62,9 @@ impl Destination {
         executable: bool,
     ) -> Result<File, ExtractError<Infallible>> {
         let path = decode_member_path(metadata, false, ExtractPolicy::default())?;
-        let (parent, name) = path
-            .as_str()
-            .rsplit_once('/')
-            .unwrap_or(("", path.as_str()));
-        let directory = self.directory(parent)?;
+        let directory = self.directory(path.parent())?;
         let mode = FileOpenMode::CreateNew { executable };
-        match mode.open(&directory, Path::new(name)) {
+        match mode.open(&directory, Path::new(leaf_name(&path))) {
             Ok(file) => Ok(file.into_std()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Err(ExtractError::PathCollision {
@@ -89,52 +88,53 @@ impl Destination {
         metadata: &MemberMetadata,
     ) -> Result<(), ExtractError<Infallible>> {
         let path = decode_member_path(metadata, true, ExtractPolicy::default())?;
-        self.directory(path.as_str())?;
+        self.directory(path)?;
         Ok(())
     }
 
-    fn directory(&self, path: &str) -> Result<Arc<Dir>, ExtractError<Infallible>> {
+    fn directory(&self, path: NormalizedPath) -> Result<Arc<Dir>, ExtractError<Infallible>> {
         const CAPACITY: usize = 32;
         if path.is_empty() {
             return Ok(Arc::clone(&self.root));
         }
-        // Resume at the deepest cached ancestor. Only whole components match.
-        let mut directory = Arc::clone(&self.root);
-        let mut start = 0;
-        if let Ok(directories) = self.directories.lock() {
-            for (name, handle) in directories.iter().rev() {
-                if name.as_ref() == path {
-                    return Ok(Arc::clone(handle));
-                }
-                if name.len() >= start
-                    && path
-                        .strip_prefix(name.as_ref())
-                        .is_some_and(|rest| rest.starts_with('/'))
-                {
-                    directory = Arc::clone(handle);
-                    start = name.len() + 1;
-                }
-            }
-        }
-
-        // Concurrent misses may create the same parents. Inspect each existing
-        // component without following links before opening it as a directory.
-        for component in path[start..].split('/') {
-            let end = start + component.len();
-            directory = Arc::new(
-                create_parent(&directory, Path::new(component))
-                    .map_err(|error| error.into_extract(path[..end].split('/').collect()))?,
+        // Concurrent misses can safely create the same parents. Keep filesystem
+        // operations outside the cache lock.
+        let (mut current, ancestor) = self.cached_ancestor(&path);
+        let mut opened = None;
+        for component in path.components().skip(current.components().count()) {
+            current.push(component);
+            let parent = opened.as_ref().unwrap_or(ancestor.as_ref());
+            opened = Some(
+                create_parent(parent, Path::new(component))
+                    .map_err(|error| error.into_extract(current.to_path_buf()))?,
             );
-            start = end + 1;
         }
+        let Some(directory) = opened else {
+            return Ok(ancestor);
+        };
+        let directory = Arc::new(directory);
         if let Ok(mut directories) = self.directories.lock()
-            && !directories.iter().any(|(name, _)| name.as_ref() == path)
+            && !directories.iter().any(|(name, _)| *name == path)
         {
             if directories.len() == CAPACITY {
                 directories.pop_front();
             }
-            directories.push_back((path.into(), Arc::clone(&directory)));
+            directories.push_back((path, Arc::clone(&directory)));
         }
         Ok(directory)
+    }
+
+    fn cached_ancestor(&self, path: &NormalizedPath) -> (NormalizedPath, Arc<Dir>) {
+        self.directories
+            .lock()
+            .ok()
+            .and_then(|directories| {
+                directories
+                    .iter()
+                    .filter(|(prefix, _)| path.starts_with(prefix))
+                    .max_by_key(|(prefix, _)| prefix.as_str().len())
+                    .cloned()
+            })
+            .unwrap_or_else(|| (NormalizedPath::default(), Arc::clone(&self.root)))
     }
 }
