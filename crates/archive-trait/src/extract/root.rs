@@ -4,6 +4,9 @@
 //! one verified directory capability.
 
 mod buffered;
+mod destination;
+
+pub use destination::Destination;
 
 use std::{
     fs as std_fs, io,
@@ -332,43 +335,48 @@ fn check_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens or creates a real directory and anchors extraction to its capability.
+fn open_destination(requested: &Path) -> io::Result<(Arc<Dir>, PathBuf)> {
+    // Ignore trailing separators and `.` on named directories so the
+    // symlink check sees the entry itself. Keep roots such as `//` intact.
+    let destination = if requested.file_name().is_some() {
+        requested.components().as_path()
+    } else {
+        requested
+    };
+    if let Err(error) = check_directory(destination) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        std_fs::create_dir_all(destination)?;
+        check_directory(destination)?;
+    }
+    let path = std_fs::canonicalize(destination)?;
+    let directory = Dir::open_ambient_dir(&path, ambient_authority())?;
+    let metadata = directory.dir_metadata()?;
+    if metadata_is_link(&metadata) || !metadata.is_dir() {
+        return Err(io::Error::other("destination is not a real directory"));
+    }
+    Ok((Arc::new(directory), path))
+}
+
 impl<E> ExtractionRoot<E> {
     // Member operations invoked by the extraction loop.
 
-    /// Opens or creates a real directory and anchors extraction to its capability.
     pub(super) async fn open(
         requested: &Path,
         policy: ExtractPolicy,
         buffered_write_failed: Arc<Notify>,
     ) -> Result<Self, ExtractError<E>> {
-        // Ignore trailing separators and `.` on named directories so the
-        // symlink check sees the entry itself. Keep roots such as `//` intact.
-        let destination = if requested.file_name().is_some() {
-            requested.components().as_path()
-        } else {
-            requested
-        }
-        .to_owned();
+        let destination = requested.to_owned();
         let (directory, destination, max_strip_depth) = tokio::task::spawn_blocking(move || {
-            if let Err(error) = check_directory(&destination) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    return Err(error);
-                }
-                std_fs::create_dir_all(&destination)?;
-                check_directory(&destination)?;
-            }
-            let path = std_fs::canonicalize(destination)?;
-            let directory = Dir::open_ambient_dir(&path, ambient_authority())?;
-            let metadata = directory.dir_metadata()?;
-            if metadata_is_link(&metadata) || !metadata.is_dir() {
-                return Err(io::Error::other("destination is not a real directory"));
-            }
+            let (directory, path) = open_destination(&destination)?;
             // Only an initially empty directory lets us account for every link.
             let max_strip_depth = directory
                 .entries()
                 .is_ok_and(|mut entries| entries.next().is_none())
                 .then_some(usize::MAX);
-            Ok((Arc::new(directory), path, max_strip_depth))
+            Ok((directory, path, max_strip_depth))
         })
         .await
         .map_err(ExtractError::<E>::BlockingTask)?

@@ -6,13 +6,14 @@
 //! Archive formats implement [`Archive`] by projecting their entries into
 //! [`Member`] values.
 //!
-//! Extraction assumes unique access to the destination directory. Concurrent
-//! mutation of that directory is outside the threat model.
+//! Extraction assumes exclusive access to the destination directory.
+//! Concurrent changes by other callers are outside the threat model.
 #![cfg_attr(
     feature = "fs",
     doc = "",
     doc = "The default [`Archive::extract_in`] implementation applies common",
-    doc = "extraction policy and filesystem behavior."
+    doc = "extraction policy and filesystem behavior. Callers that select members",
+    doc = "themselves can share an [`extract::Destination`] across readers."
 )]
 
 pub mod builder;

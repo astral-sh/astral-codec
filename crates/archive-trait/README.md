@@ -26,6 +26,13 @@ To extract the members to a directory, use `Archive::extract_in` with an
 `ExtractPolicy`. If you strip a top-level directory after extraction, use
 `Extracted::subtree` to check that symbolic links remain contained.
 
+If you select members yourself, you can share one `extract::Destination`
+across readers. Pass each member's metadata to `create_directory` or
+`create_file`. Both operations are synchronous. Write the payload to the
+returned file and read through the end of the payload to check for errors.
+Wait for all readers and writers to finish before using or removing the
+directory. This API never replaces an entry or creates a link.
+
 ## Writing
 
 Call `ArchiveBuilder::builder` on a tar or ZIP encoder to get a `Builder`.
