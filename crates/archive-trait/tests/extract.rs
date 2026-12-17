@@ -1,12 +1,24 @@
 pub mod support;
 
-use std::{collections::VecDeque, io::Read as _, path::Path, sync::mpsc, time::Duration};
+use std::{
+    collections::VecDeque,
+    io::{Read as _, Write as _},
+    path::Path,
+    sync::{Barrier, mpsc},
+    thread,
+    time::Duration,
+};
 #[cfg(unix)]
-use std::{env, fs::File, os::unix::fs::PermissionsExt as _, process::Command};
+use std::{
+    env,
+    fs::File,
+    os::unix::fs::{PermissionsExt as _, symlink},
+    process::Command,
+};
 
 use archive_trait::{
     Archive, ExtractError, ExtractPolicyViolation, Member, SpecialKind,
-    extract::{ExtractPolicy, LinkPolicy, SymlinkPolicy},
+    extract::{Destination, ExtractPolicy, LinkPolicy, SymlinkPolicy},
 };
 use cap_std::{ambient_authority, fs::Dir};
 use support::{TestArchive, TestEntry, TestError, TestPayload, entry};
@@ -120,6 +132,88 @@ async fn extracts_common_members_and_streams_payload_sizes() {
             0
         );
     }
+}
+
+#[test]
+fn shared_destination_creates_each_file_exclusively() {
+    let temp = tempdir().expect("temporary directory should be created");
+    std::fs::write(temp.path().join("probe"), b"").expect("probe should be created");
+    let case_insensitive = temp.path().join("PROBE").exists();
+    let destination = Destination::open(temp.path()).expect("destination should open");
+
+    for (left, right, aliases) in [
+        ("shared/a", "shared/b", false),
+        ("same/file", "same/./file", true),
+        ("case/file", "case/FILE", case_insensitive),
+    ] {
+        let start = Barrier::new(2);
+        let write = |name: &str| {
+            start.wait();
+            destination
+                .create_file(&entry::metadata(name), false)
+                .map(|mut file| {
+                    file.write_all(name.as_bytes())
+                        .expect("file should be writable")
+                })
+        };
+        let results = thread::scope(|scope| {
+            let first = scope.spawn(|| write(left));
+            let second = write(right);
+            [first.join().expect("worker should finish"), second]
+        });
+
+        let mut created = 0;
+        for (name, result) in [left, right].into_iter().zip(results) {
+            if result.is_ok() {
+                created += 1;
+                assert!(matches!(
+                    destination.create_file(&entry::metadata(name), false),
+                    Err(ExtractError::PathCollision { .. })
+                ));
+                assert_eq!(
+                    std::fs::read(temp.path().join(name)).expect("file should be readable"),
+                    name.as_bytes()
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ExtractError::PathCollision { path }) if path == Path::new(name)
+                ));
+            }
+        }
+        assert_eq!(created, if aliases { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn shared_destination_reuses_directories_and_rejects_conflicting_types() {
+    let temp = tempdir().expect("temporary directory should be created");
+    let destination = Destination::open(temp.path()).expect("destination should open");
+    destination
+        .create_file(&entry::metadata("parent/file"), false)
+        .expect("file and parent should be created");
+    destination
+        .create_directory(&entry::metadata("parent/"))
+        .expect("explicit directory should reuse an implicit parent");
+    destination
+        .create_directory(&entry::metadata("parent/empty/"))
+        .expect("empty directory should be created");
+    destination
+        .create_file(&entry::metadata("parents/file"), false)
+        .expect("a partial component must not match a cached parent");
+    assert!(temp.path().join("parents/file").is_file());
+    assert!(matches!(
+        destination.create_file(&entry::metadata("parent/empty"), false),
+        Err(ExtractError::PathCollision { path }) if path == Path::new("parent/empty")
+    ));
+    assert!(temp.path().join("parent/empty").is_dir());
+    for name in ["parent/file", "parent/file/child"] {
+        assert!(matches!(
+            destination.create_directory(&entry::metadata(name)),
+            Err(ExtractError::PathCollision { path }) if path == Path::new("parent/file")
+        ));
+    }
+    assert!(temp.path().join("parent/file").is_file());
 }
 
 #[tokio::test]
@@ -452,6 +546,16 @@ async fn rejects_invalid_destinations_unsafe_special_and_colliding_members() {
                 .await,
             Err(ExtractError::UnsafePath { .. })
         ));
+        let destination =
+            Destination::open(&temp.path().join(case)).expect("destination should open");
+        assert!(matches!(
+            destination.create_file(&entry::metadata(path), false),
+            Err(ExtractError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            destination.create_directory(&entry::metadata(path)),
+            Err(ExtractError::UnsafePath { .. })
+        ));
     }
     assert!(!temp.path().join("escape").exists());
 
@@ -631,6 +735,28 @@ fn cancelling_extraction_stops_pending_buffered_files() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_destination_rejects_symbolic_links() {
+    let temp = tempdir().expect("temporary directory should be created");
+    let root = temp.path().join("out");
+    std::fs::create_dir(&root).expect("destination should be created");
+    symlink("..", root.join("link")).expect("symbolic link should be created");
+    assert!(matches!(
+        Destination::open(&root.join("link")),
+        Err(ExtractError::Filesystem { .. })
+    ));
+    let destination = Destination::open(&root).expect("destination should open");
+    for name in ["link", "link/escape"] {
+        assert!(matches!(
+            destination.create_file(&entry::metadata(name), false),
+            Err(ExtractError::PathCollision { path }) if path == Path::new("link")
+        ));
+    }
+    assert!(root.join("link").is_symlink());
+    assert!(!temp.path().join("escape").exists());
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn destination_junctions_are_rejected_as_parents_and_roots() {
@@ -649,10 +775,20 @@ async fn destination_junctions_are_rejected_as_parents_and_roots() {
             .await,
         Err(ExtractError::PathCollision { path }) if path == Path::new("junction")
     ));
+    assert!(matches!(
+        Destination::open(&destination)
+            .expect("destination should open")
+            .create_file(&entry::metadata("junction/file"), false),
+        Err(ExtractError::PathCollision { path }) if path == Path::new("junction")
+    ));
     assert!(!outside.join("file").exists());
 
     let destination = temp.path().join("root-junction");
     junction::create(&outside, &destination).expect("root junction should be created");
+    assert!(matches!(
+        Destination::open(&destination),
+        Err(ExtractError::Filesystem { .. })
+    ));
     assert!(matches!(
         TestArchive::new([entry::file("file", b"archive")])
             .extract_in(&destination, ExtractPolicy::default())

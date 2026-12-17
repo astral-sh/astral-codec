@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use self::{path::decode_member, root::ExtractionRoot};
 use super::*;
+pub use root::Destination;
 
 /// Controls behavior shared by [`Archive::extract_in`] implementations.
 ///

@@ -153,7 +153,7 @@ pub(super) fn write_buffered_files(
 
 /// Match implicit-parent creation: accept real ambient directories, and never
 /// follow or replace a symbolic link or another non-directory ancestor.
-fn create_parent(directory: &Dir, path: &Path) -> Result<Dir, BufferedError> {
+pub(super) fn create_parent(directory: &Dir, path: &Path) -> Result<Dir, BufferedError> {
     if let Err(create_error) = directory.create_dir(path) {
         if create_error.kind() != io::ErrorKind::AlreadyExists {
             return Err(BufferedError::filesystem("create directory", create_error));
