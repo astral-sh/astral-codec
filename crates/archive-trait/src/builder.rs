@@ -376,9 +376,10 @@ pub trait ArchiveBuilder: Sized {
     /// Writes any format-specific archive terminator or index.
     async fn finish_archive(&mut self) -> Result<(), BuildFailure<Self::Error>>;
 
-    /// Writes files in order. Read each [`FilePayload`] in place to completion
-    /// with [`FilePayload::next_chunk`], including empty files. The builder uses
-    /// this progress to detect failures after earlier members were written.
+    /// Writes files in order and reports the first error in that order.
+    /// Read each [`FilePayload`] in place to completion with [`FilePayload::next_chunk`],
+    /// including empty files. The builder uses this progress to detect failures
+    /// after earlier members were written.
     ///
     /// Groups contain buffered files from [`Builder::add_files`] or directory traversal.
     /// [`Builder::add_file`] and streamed files always pass a single member.
@@ -465,8 +466,10 @@ impl<B: ArchiveBuilder> Builder<B> {
     ///
     /// The builder validates and writes bounded groups of files. The first
     /// error in input order wins, and earlier files may already have been
-    /// written. Rejecting the first path leaves the builder usable. An error
-    /// after output begins or cancellation during a write poisons the builder.
+    /// written. If the first path fails the builder's name or collision checks,
+    /// the builder remains usable. Once a group succeeds or the backend starts
+    /// reading any payload, even a recoverable error in the same call poisons
+    /// the builder. Cancellation during a write also poisons the builder.
     pub async fn add_files<'a, O>(
         &mut self,
         files: impl IntoIterator<Item = (&'a str, &'a [u8], O)>,
@@ -482,18 +485,17 @@ impl<B: ArchiveBuilder> Builder<B> {
         loop {
             // Check against both earlier calls and this group. Keep the archive
             // index unchanged until the backend accepts the group.
-            let mut pending = BuildEntries::new();
             let mut group = files.by_ref().take(FILE_BATCH_ENTRIES);
             let validation: Result<(), BuildError<B::Error>> =
                 group.try_for_each(|(path, bytes, options)| {
-                    let file = ArchivedEntry::NonDirectory;
-                    let entry = self.state.prepare_entry(path, file)?;
-                    pending.commit_entry(path, pending.preflight_entry(path, file)?);
-                    reservations.push(entry);
+                    reserve_batch_file(
+                        &mut reservations,
+                        self.state
+                            .prepare_entry(path, ArchivedEntry::NonDirectory)?,
+                    )?;
                     batch.push((path, FilePayload::from(bytes), options.into()));
                     Ok(())
                 });
-            drop(pending);
 
             // Finish the valid prefix before reporting a later path error.
             let write = if batch.is_empty() {
@@ -650,6 +652,38 @@ struct BuildEntries(ComponentTree<Box<str>, ArchivedEntry>);
 /// Proof that an entry was checked against the current collision state.
 struct EntryReservation {
     entry: ArchivedEntry,
+}
+
+// Keep one borrowed path per file until the backend accepts the group. Building
+// a temporary tree would allocate a node per component even for rejected paths.
+fn reserve_batch_file<'a, E>(
+    reservations: &mut Vec<(&'a str, EntryReservation)>,
+    (path, reservation): (&'a str, EntryReservation),
+) -> Result<(), BuildError<E>> {
+    let index =
+        match reservations.binary_search_by(|(other, _)| other.split('/').cmp(path.split('/'))) {
+            Ok(_) => return Err(path_collision(path)),
+            Err(index) => index,
+        };
+    // Sorting by literal components keeps each subtree contiguous. No reserved
+    // file has a reserved descendant, so only the neighbors can conflict.
+    if let Some((parent, _)) = reservations[..index].last()
+        && is_descendant(path, parent)
+    {
+        return Err(path_collision(parent));
+    }
+    if let Some((child, _)) = reservations.get(index)
+        && is_descendant(child, path)
+    {
+        return Err(path_collision(path));
+    }
+    reservations.insert(index, (path, reservation));
+    Ok(())
+}
+
+fn is_descendant(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 impl BuildEntries {
@@ -911,15 +945,16 @@ mod tests {
         for (first, second) in [("a", "a"), ("a", "a/b"), ("a/b", "a")] {
             let mut builder = NoopArchiveBuilder::default().builder();
             builder
-                .add_files([file("lib/data")])
+                .add_files([file("lib/data"), file("lib//data")])
                 .await
                 .expect("first batch");
             assert!(matches!(
                 builder.add_files([file("lib")]).await,
                 Err(BuildError::PathCollision { .. })
             ));
+            // In byte order, "a-" separates "a" from "a/b".
             assert!(matches!(
-                builder.add_files([file(first), file(second)]).await,
+                builder.add_files([file(first), file("a-"), file(second)]).await,
                 Err(BuildError::PathCollision { path }) if path == "a"
             ));
             assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
