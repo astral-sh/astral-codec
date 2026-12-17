@@ -7,9 +7,14 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
-use tokio::io::{AsyncSeek, AsyncWrite};
+use tokio::{
+    io::{AsyncSeek, AsyncWrite},
+    runtime::Builder,
+    time::timeout,
+};
 use zip_codec::{
     Archive, ArchiveBuilder, BuildError, CompressionMethod, DecodePolicy, EncodeError,
     EncodeLimits, EntryMetadata, FilePayload, LimitExceeded, Limits, Member, MemberPayload,
@@ -200,6 +205,30 @@ fn buffered_files_work_without_a_tokio_runtime() {
     let mut context = Context::from_waker(Waker::noop());
     let result = std::pin::pin!(builder.add_files(files)).poll(&mut context);
     assert!(matches!(result, Poll::Ready(Ok(()))));
+}
+
+#[test]
+fn parallel_batches_can_run_from_the_only_blocking_worker() -> TestResult {
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()?;
+    let handle = runtime.handle().clone();
+    // Drive the timer on the main thread while the blocking worker waits for DEFLATE.
+    let worker = runtime.spawn_blocking(move || {
+        handle.block_on(async {
+            let mut builder = ZipEncoder::new(Cursor::new(Vec::new()))
+                .with_parallelism(2)
+                .builder();
+            let files = ["a", "b"].map(|path| (path, b"x".as_slice(), EntryMetadata::default()));
+            timeout(Duration::from_secs(10), builder.add_files(files))
+                .await
+                .expect("compression should not wait for the caller's blocking pool")?;
+            builder.finish().await
+        })
+    });
+    runtime.block_on(worker)??;
+    Ok(())
 }
 
 #[test]
@@ -489,13 +518,19 @@ async fn cancellation_after_output_starts_poisoning_the_builder() -> TestResult 
             .builder();
 
         {
-            let metadata = EntryMetadata::default();
             let mut future = Box::pin(async {
                 if matches!(fault, Fault::PauseWrite) {
-                    let files = ["a", "b"].map(|path| (path, source.as_slice(), metadata));
+                    let stored = ZipFileOptions::default();
+                    let deflated = stored.compression(CompressionMethod::Deflate);
+                    let files = [
+                        ("a", source.as_slice(), stored),
+                        ("b", b"x".as_slice(), deflated),
+                    ];
                     builder.add_files(files).await
                 } else {
-                    builder.add_file("file", &source[..], metadata).await
+                    builder
+                        .add_file("file", &source[..], EntryMetadata::default())
+                        .await
                 }
             });
             poll_fn(|context| {

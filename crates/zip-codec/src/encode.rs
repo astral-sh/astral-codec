@@ -13,6 +13,8 @@ use std::{
     collections::VecDeque,
     io::{self, SeekFrom},
     iter, mem,
+    sync::LazyLock,
+    thread,
 };
 
 use archive_trait::{
@@ -22,7 +24,7 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use thiserror::Error;
 use tokio::{
     io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    runtime::Handle,
+    runtime::{Builder, Handle, Runtime},
     task::JoinHandle,
 };
 use zip_framing::{
@@ -32,6 +34,17 @@ use zip_framing::{
 };
 
 use crate::payload::{CHUNK_SIZE, update_crc};
+
+// A synchronous caller can occupy the last blocking thread in its runtime
+// while waiting for us. Only use the blocking pool of this private runtime.
+// Its workers start on demand and need no thread driving the async scheduler.
+static DEFLATE_RUNTIME: LazyLock<Option<Runtime>> = LazyLock::new(|| {
+    Builder::new_current_thread()
+        .thread_name("zip-deflate")
+        .max_blocking_threads(thread::available_parallelism().map_or(1, usize::from))
+        .build()
+        .ok()
+});
 
 /// Options for one regular ZIP file.
 ///
@@ -174,13 +187,18 @@ impl<W> ZipEncoder<W> {
     /// and [`archive_trait::Builder::add_directory_all`].
     ///
     /// Encoding is serial by default, when `files` is 0 or 1, or outside a
-    /// Tokio runtime. For buffered groups, the encoder copies up to `files`
-    /// inputs to Tokio's blocking pool and writes results in input order.
+    /// Tokio runtime. Encoders share a dedicated pool of compression workers,
+    /// limited to the available parallelism at initialization. Each encoder
+    /// can have up to `files` jobs outstanding and writes results in input order.
+    /// Each job copies the input and buffers the compressed member. Use
+    /// [`archive_trait::Builder::add_file`] to stream large files.
     /// Stored files and [`archive_trait::Builder::add_file`] use the calling task.
     ///
     /// When polling with another executor such as `futures_lite::future::block_on`,
     /// keep a [`tokio::runtime::Runtime::enter`] guard alive on the polling thread
-    /// to enable parallel compression. Filesystem traversal itself requires Tokio.
+    /// to enable parallel compression. If the build uses filesystem traversal
+    /// or Tokio file I/O, avoid blocking on it from the runtime's blocking pool.
+    /// Those operations need the same pool and can deadlock if all workers wait.
     pub fn with_parallelism(mut self, files: usize) -> Self {
         self.parallelism = files;
         self
@@ -377,7 +395,7 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ZipEncoder<W> {
     async fn write_parallel(
         &mut self,
         files: &mut [(&str, FilePayload<'_>, ZipFileOptions)],
-        runtime: &Handle,
+        runtime: &Runtime,
     ) -> Result<(), BuildError<EncodeError>> {
         let mut pending = VecDeque::new();
         let mut files = files.iter_mut();
@@ -478,10 +496,14 @@ impl<W: AsyncWrite + AsyncSeek + Unpin> ArchiveBuilder for ZipEncoder<W> {
     ) -> Result<(), BuildFailure<Self::Error>> {
         if self.parallelism > 1
             && files.len() > 1
-            && let Ok(runtime) = Handle::try_current()
+            && Handle::try_current().is_ok()
+            && files.iter().any(|(_, payload, options)| {
+                options.resolve(self.method, payload.size()).0 == CompressionMethod::Deflate
+            })
+            && let Some(runtime) = DEFLATE_RUNTIME.as_ref()
         {
             let count = self.count;
-            return self.write_parallel(files, &runtime).await.map_err(|error| {
+            return self.write_parallel(files, runtime).await.map_err(|error| {
                 if self.count == count {
                     BuildFailure::recoverable(error)
                 } else {
@@ -576,7 +598,7 @@ fn compress_step(
 struct DeflateTask(JoinHandle<Result<(u32, Vec<u8>), EncodeError>>);
 
 impl DeflateTask {
-    fn start(runtime: &Handle, data: Vec<u8>, header_size: usize, level: Compression) -> Self {
+    fn start(runtime: &Runtime, data: Vec<u8>, header_size: usize, level: Compression) -> Self {
         Self(runtime.spawn_blocking(move || {
             let mut crc = Crc::new();
             let mut compressor = Compress::new(level, false);
