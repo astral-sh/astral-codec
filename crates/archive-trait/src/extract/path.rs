@@ -14,7 +14,7 @@ pub(super) struct ExtractMember {
 }
 
 /// A normalized, contained extraction path whose components are valid UTF-8.
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct NormalizedPath(String);
 
 impl NormalizedPath {
@@ -38,6 +38,14 @@ impl NormalizedPath {
         let mut components = self.components();
         components.next_back();
         components
+    }
+
+    pub(super) fn parent(&self) -> Self {
+        if let Some((parent, _)) = self.0.rsplit_once('/') {
+            Self(parent.to_owned())
+        } else {
+            Self::default()
+        }
     }
 
     pub(super) fn file_name(&self) -> Option<&str> {
