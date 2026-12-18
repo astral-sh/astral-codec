@@ -44,8 +44,8 @@ use {
 };
 
 use self::buffered::{
-    BufferedBatchResult, BufferedFile, BufferedFileReplacement, BufferedOperation,
-    write_buffered_files,
+    BufferedBatchResult, BufferedError, BufferedFile, BufferedFileReplacement, BufferedOperation,
+    create_parent, write_buffered_files,
 };
 use super::{
     LinkPolicy,
@@ -909,48 +909,23 @@ impl<E> ExtractionRoot<E> {
             self.replace_leaf(path, entry, parent).await?;
         }
 
-        let create_error =
-            |source| ExtractError::filesystem("create directory", path.to_path_buf(), source);
-        let collision = match self.try_create_directory(path, parent).await? {
-            Ok(directory) => {
-                self.record_directory(entry, parent, directory);
-                return Ok(());
+        let (directory, relative_path) = self.entry_capability(path, parent);
+        let directory = match run_blocking_io(directory, relative_path, create_parent).await? {
+            Ok(directory) => directory,
+            Err(BufferedError::Collision) if purpose == DirectoryPurpose::ExplicitMember => {
+                self.replace_leaf(path, entry, parent).await?;
+                self.try_create_directory(path, parent)
+                    .await?
+                    .map_err(|source| {
+                        ExtractError::filesystem("create directory", path.to_path_buf(), source)
+                    })?
             }
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => source,
-            Err(source) => return Err(create_error(source)),
+            Err(error) => return Err(error.into_extract(path.to_path_buf())),
         };
-
-        let Some(metadata) = self.metadata(path, parent).await? else {
-            return Err(create_error(collision));
-        };
-        if metadata.is_dir() && !metadata_is_link(&metadata) {
-            let directory = self
-                .with_entry_parent("open directory", path, parent, |directory, path| {
-                    directory.open_dir(path)
-                })
-                .await?;
-            self.record_directory(entry, parent, directory);
-            return Ok(());
-        }
-
-        if purpose == DirectoryPurpose::ImplicitParent {
-            return Err(ExtractError::PathCollision {
-                path: path.to_path_buf(),
-            });
-        }
-        self.replace_leaf(path, entry, parent).await?;
-        let directory = self
-            .try_create_directory(path, parent)
-            .await?
-            .map_err(create_error)?;
-        self.record_directory(entry, parent, directory);
-        Ok(())
-    }
-
-    fn record_directory(&mut self, entry: EntryId, parent: EntryId, directory: Dir) {
         self.directory_handles
             .insert(entry, parent, Arc::new(directory));
         self.entries.set_state(entry, ExtractedEntry::Directory);
+        Ok(())
     }
 
     async fn replace_leaf(
@@ -1134,10 +1109,8 @@ impl<E> ExtractionRoot<E> {
         .await
     }
 
-    /// Creates and opens a directory in one blocking task.
-    ///
-    /// The inner result carries errors from `create_dir` so callers can handle
-    /// `AlreadyExists` without allocating a diagnostic path. Open errors abort extraction.
+    /// After replacing a leaf, require a new directory and distinguish
+    /// creation errors from failures to open it.
     async fn try_create_directory(
         &self,
         path: &NormalizedPath,
@@ -1304,10 +1277,10 @@ async fn run_blocking_io<E, T, F>(
     directory: Arc<Dir>,
     relative_path: PathBuf,
     action: F,
-) -> Result<io::Result<T>, ExtractError<E>>
+) -> Result<T, ExtractError<E>>
 where
     T: Send + 'static,
-    F: FnOnce(&Dir, &Path) -> io::Result<T> + Send + 'static,
+    F: FnOnce(&Dir, &Path) -> T + Send + 'static,
 {
     tokio::task::spawn_blocking(move || action(&directory, &relative_path))
         .await
