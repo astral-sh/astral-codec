@@ -6,6 +6,8 @@
 //! concern.
 
 use std::io;
+#[cfg(unix)]
+use std::{fs::Metadata, os::unix::fs::MetadataExt as _};
 
 use archive_trait::{
     ArchiveBuilder, BuildError, EntryMetadata,
@@ -14,11 +16,54 @@ use archive_trait::{
 use tar_framing::{
     UstarKind,
     write::{
-        FramingWriteError, PaxMember, end_marker_bytes, frame_pax_member_into, payload_padding,
+        FramingWriteError, PaxMember, PaxMemberMetadata, end_marker_bytes,
+        frame_pax_member_with_metadata_into, payload_padding,
     },
 };
 use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+/// Options for one regular tar file.
+///
+/// Construct from [`EntryMetadata`] to use the default, deterministic metadata.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TarFileOptions {
+    metadata: EntryMetadata,
+    unix_metadata: Option<PaxMemberMetadata>,
+}
+
+impl TarFileOptions {
+    /// Preserves the source file's Unix mode, numeric ownership, and modification
+    /// time at whole-second precision. Modification times before the Unix epoch
+    /// return an [`io::ErrorKind::InvalidInput`] error.
+    #[cfg(unix)]
+    pub fn preserve_metadata(metadata: &Metadata) -> io::Result<Self> {
+        let mtime = u64::try_from(metadata.mtime()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mtime is before the Unix epoch",
+            )
+        })?;
+        Ok(Self {
+            unix_metadata: Some(PaxMemberMetadata {
+                mode: metadata.mode(),
+                uid: u64::from(metadata.uid()),
+                gid: u64::from(metadata.gid()),
+                mtime,
+            }),
+            ..Self::default()
+        })
+    }
+}
+
+impl From<EntryMetadata> for TarFileOptions {
+    fn from(metadata: EntryMetadata) -> Self {
+        Self {
+            metadata,
+            unix_metadata: None,
+        }
+    }
+}
 
 /// A pure-pax format writer for use with [`ArchiveBuilder::builder`].
 pub struct TarEncoder<W> {
@@ -50,16 +95,22 @@ impl<W: AsyncWrite + Unpin> TarEncoder<W> {
     async fn write_member(
         &mut self,
         member: PaxMember<'_>,
+        metadata: Option<PaxMemberMetadata>,
     ) -> Result<(), BuildFailure<EncodeError>> {
         let next_sequence = self.sequence.checked_add(1).ok_or_else(|| {
             BuildFailure::recoverable(BuildError::Encoder(EncodeError::ArithmeticOverflow {
                 context: "pax member sequence",
             }))
         })?;
-        frame_pax_member_into(self.sequence, member, &mut self.framing_buffer)
-            .map_err(EncodeError::Framing)
-            .map_err(BuildError::Encoder)
-            .map_err(BuildFailure::recoverable)?;
+        frame_pax_member_with_metadata_into(
+            self.sequence,
+            member,
+            metadata,
+            &mut self.framing_buffer,
+        )
+        .map_err(EncodeError::Framing)
+        .map_err(BuildError::Encoder)
+        .map_err(BuildFailure::recoverable)?;
         if let Err(source) = self.writer.write_all(&self.framing_buffer).await {
             return Err(BuildFailure::poisoned(BuildError::Encoder(
                 EncodeError::Write { source },
@@ -81,7 +132,7 @@ impl<W: AsyncWrite + Unpin> TarEncoder<W> {
 
 impl<W: AsyncWrite + Unpin> ArchiveBuilder for TarEncoder<W> {
     type Error = EncodeError;
-    type FileOptions = EntryMetadata;
+    type FileOptions = TarFileOptions;
 
     async fn finish_archive(&mut self) -> Result<(), BuildFailure<Self::Error>> {
         self.write_bytes(end_marker_bytes()).await
@@ -91,14 +142,17 @@ impl<W: AsyncWrite + Unpin> ArchiveBuilder for TarEncoder<W> {
         &mut self,
         files: &mut [(&str, FilePayload<'_>, Self::FileOptions)],
     ) -> Result<(), BuildFailure<Self::Error>> {
-        for (path, payload, metadata) in files {
-            self.write_member(PaxMember {
-                path,
-                kind: UstarKind::Regular,
-                size: payload.size(),
-                link_path: None,
-                executable: metadata.is_executable(),
-            })
+        for (path, payload, options) in files {
+            self.write_member(
+                PaxMember {
+                    path,
+                    kind: UstarKind::Regular,
+                    size: payload.size(),
+                    link_path: None,
+                    executable: options.metadata.is_executable(),
+                },
+                options.unix_metadata,
+            )
             .await?;
             while let Some(chunk) = payload.next_chunk().await.map_err(BuildFailure::poisoned)? {
                 self.write_bytes(chunk).await?;
@@ -115,13 +169,16 @@ impl<W: AsyncWrite + Unpin> ArchiveBuilder for TarEncoder<W> {
         &mut self,
         path: &str,
     ) -> Result<(), BuildFailure<Self::Error>> {
-        self.write_member(PaxMember {
-            path,
-            kind: UstarKind::Directory,
-            size: 0,
-            link_path: None,
-            executable: false,
-        })
+        self.write_member(
+            PaxMember {
+                path,
+                kind: UstarKind::Directory,
+                size: 0,
+                link_path: None,
+                executable: false,
+            },
+            None,
+        )
         .await
     }
 
@@ -130,13 +187,16 @@ impl<W: AsyncWrite + Unpin> ArchiveBuilder for TarEncoder<W> {
         path: &str,
         target: &str,
     ) -> Result<(), BuildFailure<Self::Error>> {
-        self.write_member(PaxMember {
-            path,
-            kind: UstarKind::SymbolicLink,
-            size: 0,
-            link_path: Some(target),
-            executable: false,
-        })
+        self.write_member(
+            PaxMember {
+                path,
+                kind: UstarKind::SymbolicLink,
+                size: 0,
+                link_path: Some(target),
+                executable: false,
+            },
+            None,
+        )
         .await
     }
 }
