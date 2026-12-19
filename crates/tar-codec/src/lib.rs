@@ -23,7 +23,7 @@ pub use archive_trait::{
 #[cfg(feature = "fs")]
 pub use archive_trait::{ExtractError, ExtractPolicyViolation, TraversalError, extract};
 pub use decode::{
-    DecodeError, DecodePolicy, DecodePolicyViolation, PaxDecodePolicy, PaxVendorAllowlist,
-    PaxVendorExtensionPolicy, TarArchive, TarMemberPayload, TrailingDataPolicy,
+    DecodeError, DecodePolicy, DecodePolicyViolation, FrameError, FrameErrorInner, PaxDecodePolicy,
+    PaxVendorAllowlist, PaxVendorExtensionPolicy, TarArchive, TarMemberPayload, TrailingDataPolicy,
 };
-pub use encode::{EncodeError, TarEncoder};
+pub use encode::{EncodeError, FramingWriteError, TarEncoder};
