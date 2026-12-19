@@ -26,6 +26,8 @@ use crate::{
 };
 
 const FILE_PAYLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+// Bound validation lookahead even when the caller supplies a lazy iterator.
+const FILE_BATCH_ENTRIES: usize = 256;
 
 /// Minimal regular-file metadata accepted by [`Builder`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -112,7 +114,7 @@ impl BuilderState {
 
     fn prepare_entry<'a, E>(
         &self,
-        path: &'a impl AsRef<Path>,
+        path: &'a (impl AsRef<Path> + ?Sized),
         entry: ArchivedEntry,
     ) -> Result<(&'a str, EntryReservation), BuildError<E>> {
         self.ensure_active()?;
@@ -374,10 +376,12 @@ pub trait ArchiveBuilder: Sized {
     /// Writes any format-specific archive terminator or index.
     async fn finish_archive(&mut self) -> Result<(), BuildFailure<Self::Error>>;
 
-    /// Writes files in order. Read each [`FilePayload`] to completion with
-    /// [`FilePayload::next_chunk`].
+    /// Writes files in order and reports the first error in that order.
+    /// Read each [`FilePayload`] in place to completion with [`FilePayload::next_chunk`],
+    /// including empty files. The builder uses this progress to detect failures
+    /// after earlier members were written.
     ///
-    /// Only consecutive files buffered during directory traversal are grouped.
+    /// Groups contain buffered files from [`Builder::add_files`] or directory traversal.
     /// [`Builder::add_file`] and streamed files always pass a single member.
     async fn write_file_members(
         &mut self,
@@ -454,6 +458,68 @@ impl<B: ArchiveBuilder> Builder<B> {
 
         self.state.entries.commit_entry(path, reservation);
         Ok(())
+    }
+
+    /// Adds buffered files in input order. Each item supplies an archive path,
+    /// uncompressed bytes, and either [`EntryMetadata`] or [`ArchiveBuilder::FileOptions`].
+    /// Use [`Self::add_file`] for a streamed payload.
+    ///
+    /// The builder validates and writes bounded groups of files. The first
+    /// error in input order wins, and earlier files may already have been
+    /// written. If the first path fails the builder's name or collision checks,
+    /// the builder remains usable. Once a group succeeds or the backend starts
+    /// reading any payload, even a recoverable error in the same call poisons
+    /// the builder. Cancellation during a write also poisons the builder.
+    pub async fn add_files<'a, O>(
+        &mut self,
+        files: impl IntoIterator<Item = (&'a str, &'a [u8], O)>,
+    ) -> Result<(), BuildError<B::Error>>
+    where
+        O: Into<B::FileOptions>,
+    {
+        self.state.ensure_active()?;
+        let mut files = files.into_iter();
+        let mut batch = Vec::new();
+        let mut reservations = Vec::new();
+        let mut emitted = false;
+        loop {
+            // Check against both earlier calls and this group. Keep the archive
+            // index unchanged until the backend accepts the group.
+            let mut group = files.by_ref().take(FILE_BATCH_ENTRIES);
+            let validation: Result<(), BuildError<B::Error>> =
+                group.try_for_each(|(path, bytes, options)| {
+                    reserve_batch_file(
+                        &mut reservations,
+                        self.state
+                            .prepare_entry(path, ArchivedEntry::NonDirectory)?,
+                    )?;
+                    batch.push((path, FilePayload::from(bytes), options.into()));
+                    Ok(())
+                });
+
+            // Finish the valid prefix before reporting a later path error.
+            let write = if batch.is_empty() {
+                Ok(())
+            } else {
+                self.state.begin_write();
+                let result = self.backend.write_file_members(&mut batch).await;
+                // A recoverable failure on a later file may follow a complete
+                // first member, even when that member's payload was empty.
+                emitted |= result.is_ok() || batch.iter().any(|(_, payload, _)| payload.started);
+                result
+            };
+            self.state.complete_write(
+                write.and(validation.map_err(BuildFailure::recoverable)),
+                emitted,
+            )?;
+            for (path, reservation) in reservations.drain(..) {
+                self.state.entries.commit_entry(path, reservation);
+            }
+            if batch.len() < FILE_BATCH_ENTRIES {
+                return Ok(());
+            }
+            batch.clear();
+        }
     }
 
     /// Adds one directory member without reading from the filesystem.
@@ -586,6 +652,38 @@ struct BuildEntries(ComponentTree<Box<str>, ArchivedEntry>);
 /// Proof that an entry was checked against the current collision state.
 struct EntryReservation {
     entry: ArchivedEntry,
+}
+
+// Keep one borrowed path per file until the backend accepts the group. Building
+// a temporary tree would allocate a node per component even for rejected paths.
+fn reserve_batch_file<'a, E>(
+    reservations: &mut Vec<(&'a str, EntryReservation)>,
+    (path, reservation): (&'a str, EntryReservation),
+) -> Result<(), BuildError<E>> {
+    let index =
+        match reservations.binary_search_by(|(other, _)| other.split('/').cmp(path.split('/'))) {
+            Ok(_) => return Err(path_collision(path)),
+            Err(index) => index,
+        };
+    // Sorting by literal components keeps each subtree contiguous. No reserved
+    // file has a reserved descendant, so only the neighbors can conflict.
+    if let Some((parent, _)) = reservations[..index].last()
+        && is_descendant(path, parent)
+    {
+        return Err(path_collision(parent));
+    }
+    if let Some((child, _)) = reservations.get(index)
+        && is_descendant(child, path)
+    {
+        return Err(path_collision(path));
+    }
+    reservations.insert(index, (path, reservation));
+    Ok(())
+}
+
+fn is_descendant(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 impl BuildEntries {
@@ -822,6 +920,45 @@ mod tests {
             .add_file("parent/file", b"".as_slice(), EntryMetadata::default())
             .await
             .expect("a recoverable failure should not reserve the path");
+
+        let paths = (0..=FILE_BATCH_ENTRIES)
+            .map(|index| format!("dir/{index}"))
+            .collect::<Vec<_>>();
+        let mut files = paths
+            .iter()
+            .map(|path| (path.as_str(), b"".as_slice(), EntryMetadata::default()));
+        builder.backend.fail_next_file = true;
+        assert!(matches!(
+            builder.add_files(&mut files).await,
+            Err(BuildError::Encoder(TestError))
+        ));
+        assert_eq!(files.len(), 1, "lookahead should stop at one group");
+        builder
+            .add_files([("dir", b"".as_slice(), EntryMetadata::default())])
+            .await
+            .expect("a rejected group should leave no implicit directories");
+    }
+
+    #[tokio::test]
+    async fn batches_share_collision_state() {
+        let file = |path| (path, b"".as_slice(), EntryMetadata::default());
+        for (first, second) in [("a", "a"), ("a", "a/b"), ("a/b", "a")] {
+            let mut builder = NoopArchiveBuilder::default().builder();
+            builder
+                .add_files([file("lib/data"), file("lib//data")])
+                .await
+                .expect("first batch");
+            assert!(matches!(
+                builder.add_files([file("lib")]).await,
+                Err(BuildError::PathCollision { .. })
+            ));
+            // In byte order, "a-" separates "a" from "a/b".
+            assert!(matches!(
+                builder.add_files([file(first), file("a-"), file(second)]).await,
+                Err(BuildError::PathCollision { path }) if path == "a"
+            ));
+            assert!(matches!(builder.finish().await, Err(BuildError::Poisoned)));
+        }
     }
 
     #[tokio::test]
