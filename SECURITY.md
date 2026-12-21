@@ -40,28 +40,18 @@ General properties:
 - By default, an attacker should never be able to extract files or other stream contents
   outside of the extraction root. A user must explicitly opt into a non-default extraction
   policy to allow this.
-- Preserving symbolic links requires an initially empty extraction root under the
-  caller's exclusive control. Extraction creates links in archive order and never
-  follows them or replaces real directories.
-- Under ordinary Unix path resolution, an extracted symbolic link cannot lead
-  outside that root. Any `..` components must come before the first named component
-  and can ascend only as far as the root. All links in the tree obey this rule.
-  Targets can be missing or cyclic.
-- To move a subdirectory, start with an empty destination and use
-  `Extracted::subtree` on the directory to keep. Leave the tree unchanged
-  until the move. Extraction records the shallowest depth reached by any
-  ascending symlink. For example, `pkg/bin/tool -> ../lib/tool` permits
-  moving `pkg` but rules out moving `pkg/bin`. The limit applies across
-  the archive, including links later overwritten.
+- Preserving symbolic links requires an initially empty extraction root. Resolving
+  an extracted symbolic link must never leave that root.
+- The same guarantee holds for a directory returned by `Extracted::subtree` if
+  the tree remains unchanged between extraction and the move.
 - If you drop an `Archive::extract_in` future, pending filesystem operations can still
   modify the extraction root. Retry a cancelled extraction in a fresh directory.
 
 In addition, the following are **never** considered security vulnerabilities within
 archive-trait:
 
-- Race conditions during extraction that are caused by concurrent, external
-  mutations of the extraction root. archive-trait assumes that it has unique write
-  access to the extraction root.
+- Race conditions caused by external changes to the extraction root. The caller must
+  have exclusive write access to the tree throughout extraction.
 - Race conditions during archive construction that are caused by concurrent,
   external mutations of the file(s) being archived. tar-codec assumes that it has
   unique read access to any requested files at the time of archival.
