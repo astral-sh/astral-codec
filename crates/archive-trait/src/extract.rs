@@ -16,22 +16,14 @@ pub use root::Extracted;
 
 /// Controls behavior shared by [`Archive::extract_in`] implementations.
 ///
-/// See each configuration API for its default.
-#[derive(Clone, Copy, Debug)]
-pub struct ExtractPolicy {
-    pub(crate) link_policy: LinkPolicy,
-    pub(crate) allow_overwrites: bool,
-    pub(crate) name_validation: crate::name::NameValidation,
-}
-
-/// Controls how symbolic- and hard-link members are extracted.
-///
 /// By default, extraction preserves symbolic links on Unix and rejects hard
 /// links. See [`SymlinkPolicy::Preserve`] for the destination requirements.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct LinkPolicy {
-    pub(crate) symlink_policy: SymlinkPolicy,
-    pub(crate) allow_hard_links: bool,
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractPolicy {
+    symlink_policy: SymlinkPolicy,
+    allow_hard_links: bool,
+    allow_overwrites: bool,
+    name_validation: crate::name::NameValidation,
 }
 
 /// Controls how symbolic-link members are handled during extraction.
@@ -58,7 +50,8 @@ pub enum SymlinkPolicy {
 impl Default for ExtractPolicy {
     fn default() -> Self {
         Self {
-            link_policy: LinkPolicy::default(),
+            symlink_policy: SymlinkPolicy::default(),
+            allow_hard_links: false,
             allow_overwrites: true,
             name_validation: crate::name::NameValidation::Default,
         }
@@ -66,9 +59,23 @@ impl Default for ExtractPolicy {
 }
 
 impl ExtractPolicy {
-    /// Configures symbolic- and hard-link extraction behavior.
-    pub fn link_policy(mut self, policy: LinkPolicy) -> Self {
-        self.link_policy = policy;
+    /// Configures how symbolic-link members are handled during extraction.
+    ///
+    /// Symbolic links are preserved by default. Platforms without native
+    /// symbolic-link creation require [`SymlinkPolicy::Skip`] or
+    /// [`SymlinkPolicy::Reject`].
+    pub fn symlink_policy(mut self, policy: SymlinkPolicy) -> Self {
+        self.symlink_policy = policy;
+        self
+    }
+
+    /// Configures whether hard-link members may be extracted.
+    ///
+    /// Hard links are **forbidden by default** because they are uncommon,
+    /// difficult to extract consistently, and prone to implementation
+    /// differentials. Enable them only for trusted archives.
+    pub fn allow_hard_links(mut self, allow: bool) -> Self {
+        self.allow_hard_links = allow;
         self
     }
 
@@ -110,28 +117,6 @@ impl ExtractPolicy {
     }
 }
 
-impl LinkPolicy {
-    /// Configures how symbolic-link members are handled during extraction.
-    ///
-    /// Symbolic links are preserved by default. Platforms without native
-    /// symbolic-link creation require [`SymlinkPolicy::Skip`] or
-    /// [`SymlinkPolicy::Reject`].
-    pub fn symlink_policy(mut self, policy: SymlinkPolicy) -> Self {
-        self.symlink_policy = policy;
-        self
-    }
-
-    /// Configures whether hard-link members may be extracted.
-    ///
-    /// Hard links are **forbidden by default** because they are uncommon,
-    /// difficult to extract consistently, and prone to implementation
-    /// differentials. Enable them only for trusted archives.
-    pub fn allow_hard_links(mut self, allow: bool) -> Self {
-        self.allow_hard_links = allow;
-        self
-    }
-}
-
 /// Extracts a member stream into `destination` under the shared extraction policy.
 /// Archive implementations that prepare their input can call this from
 /// [`Archive::extract_in`].
@@ -170,7 +155,7 @@ pub async fn extract<A: Archive>(
                 }
                 Member::Directory { .. } => root.extract_directory(&decoded.path).await?,
                 Member::SymbolicLink { .. } => {
-                    if policy.link_policy.symlink_policy == SymlinkPolicy::Preserve {
+                    if policy.symlink_policy == SymlinkPolicy::Preserve {
                         root.extract_symlink(decoded).await?;
                     }
                 }
@@ -215,7 +200,7 @@ fn check_member_policy<E, P>(
     let position = member.metadata().position;
     match member {
         Member::SymbolicLink { .. } => {
-            let violation = match policy.link_policy.symlink_policy {
+            let violation = match policy.symlink_policy {
                 SymlinkPolicy::Reject => Some(ExtractPolicyViolation::SymbolicLink),
                 #[cfg(not(unix))]
                 SymlinkPolicy::Preserve => {
@@ -227,7 +212,7 @@ fn check_member_policy<E, P>(
                 return Err(ExtractError::policy_violation(position, violation));
             }
         }
-        Member::HardLink { .. } if !policy.link_policy.allow_hard_links => {
+        Member::HardLink { .. } if !policy.allow_hard_links => {
             return Err(ExtractError::policy_violation(
                 position,
                 ExtractPolicyViolation::HardLink,

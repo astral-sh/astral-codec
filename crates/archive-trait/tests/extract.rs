@@ -6,7 +6,7 @@ use std::{env, fs::File, iter, os::unix::fs::PermissionsExt as _, process::Comma
 
 use archive_trait::{
     Archive, ExtractError, ExtractPolicyViolation, Member, SpecialKind,
-    extract::{ExtractPolicy, LinkPolicy, SymlinkPolicy},
+    extract::{ExtractPolicy, SymlinkPolicy},
 };
 use cap_std::{ambient_authority, fs::Dir};
 use support::{TestArchive, TestEntry, TestError, TestPayload, entry};
@@ -336,11 +336,9 @@ async fn extraction_reports_descriptor_exhaustion() {
 #[tokio::test]
 async fn name_validation_covers_member_and_link_values() {
     let temp = tempdir().expect("temporary directory should be created");
-    let policy = ExtractPolicy::default().link_policy(
-        LinkPolicy::default()
-            .allow_hard_links(true)
-            .symlink_policy(SymlinkPolicy::Skip),
-    );
+    let policy = ExtractPolicy::default()
+        .allow_hard_links(true)
+        .symlink_policy(SymlinkPolicy::Skip);
     for (case, member, context) in [
         ("member", entry::file(" rejected", b""), "member path"),
         (

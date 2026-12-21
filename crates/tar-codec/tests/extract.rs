@@ -12,8 +12,6 @@ use support::EntryKind;
 use support::{
     ArchiveBuilder, ArchiveFormat, header, pax_record, set_ustar_path, single_pax_member,
 };
-#[cfg(unix)]
-use tar_codec::extract::LinkPolicy;
 use tar_codec::{
     Archive as _, DecodeError, ExtractError, ExtractPolicyViolation, TarArchive,
     extract::ExtractPolicy,
@@ -390,7 +388,7 @@ async fn later_entries_replace_representative_cross_kind_paths() {
         TarArchive::new(bytes.as_slice())
             .extract_in(
                 &destination,
-                ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
+                ExtractPolicy::default().allow_hard_links(true),
             )
             .await
             .unwrap();
@@ -444,7 +442,7 @@ async fn extraction_rejects_non_directory_parents() {
             TarArchive::new(bytes.as_slice())
                 .extract_in(
                     &destination,
-                    ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
+                    ExtractPolicy::default().allow_hard_links(true),
                 )
                 .await,
             Err(ExtractError::PathCollision { path }) if path == Path::new("parent")
@@ -599,7 +597,7 @@ async fn directories_are_never_replaced() -> std::io::Result<()> {
             TarArchive::new(bytes.as_slice())
                 .extract_in(
                     &destination,
-                    ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
+                    ExtractPolicy::default().allow_hard_links(true),
                 )
                 .await,
             Err(ExtractError::PathCollision { path }) if path == Path::new("same")

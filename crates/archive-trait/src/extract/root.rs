@@ -281,9 +281,10 @@ impl Extracted {
                 "selecting a subtree requires an initially empty destination",
             ));
         };
+        let relative = relative.as_ref();
         let mut selected = self.destination.clone();
         let mut depth = 0;
-        for component in relative.as_ref().components() {
+        for component in relative.components() {
             if component == Component::CurDir {
                 continue;
             }
@@ -308,7 +309,9 @@ impl Extracted {
             if depth > max_strip_depth {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "a symbolic link could escape the selected directory",
+                    format!(
+                        "cannot select {relative:?} because symbolic links limit the subtree depth to {max_strip_depth}"
+                    ),
                 ));
             }
             selected.push(name);

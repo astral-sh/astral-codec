@@ -9,10 +9,7 @@ use support::pax_record;
 use support::{ArchiveBuilder, single_pax_member};
 #[cfg(not(unix))]
 use tar_codec::ExtractPolicyViolation;
-use tar_codec::{
-    Archive as _, ExtractError, TarArchive,
-    extract::{ExtractPolicy, LinkPolicy},
-};
+use tar_codec::{Archive as _, ExtractError, TarArchive, extract::ExtractPolicy};
 #[cfg(unix)]
 use tar_framing::PaxKeyword;
 use tempfile::tempdir;
@@ -233,7 +230,7 @@ async fn later_link_entries_replace_links_of_the_same_kind() {
         TarArchive::new(bytes.as_slice())
             .extract_in(
                 &destination,
-                ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
+                ExtractPolicy::default().allow_hard_links(true),
             )
             .await
             .unwrap();
@@ -374,7 +371,7 @@ async fn case_folded_symlink_parents_and_targets_cannot_escape() {
         .ustar("dir/f", b'0', b"original", "", 0o644)
         .ustar("dir/F", b'2', b"", "..", 0o644)
         .ustar("alias", b'1', b"", "dir/f", 0o644);
-    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
+    let policy = ExtractPolicy::default().allow_hard_links(true);
     assert!(matches!(
         TarArchive::new(archive.finish().as_slice())
             .extract_in(&destination, policy)
@@ -391,7 +388,7 @@ async fn case_folded_symlink_parents_and_targets_cannot_escape() {
 #[tokio::test]
 async fn hard_links_require_prior_archive_targets() {
     let temp = tempdir().unwrap();
-    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
+    let policy = ExtractPolicy::default().allow_hard_links(true);
     let unresolved = single_pax_member("b", b'1', b"", "a", 0o644);
     assert!(matches!(
         TarArchive::new(unresolved.as_slice())
@@ -444,7 +441,7 @@ async fn hard_links_require_prior_archive_targets() {
 
 #[tokio::test]
 async fn rejects_directory_required_hard_link_targets() {
-    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
+    let policy = ExtractPolicy::default().allow_hard_links(true);
     for target in ["a/", "a/.", "a//", "./a/", "a/./", "a/child/.."] {
         let temp = tempdir().expect("temporary directory should be created");
         let destination = temp.path().join("out");
@@ -486,8 +483,7 @@ async fn hard_links_cannot_replace_their_targets() {
             TarArchive::new(bytes.as_slice())
                 .extract_in(
                     &destination,
-                    ExtractPolicy::default()
-                        .link_policy(LinkPolicy::default().allow_hard_links(true)),
+                    ExtractPolicy::default().allow_hard_links(true),
                 )
                 .await,
             Err(ExtractError::InvalidLink { .. })
@@ -507,10 +503,7 @@ async fn native_symlink_and_hard_link_builders_compose() {
         .ustar("hard", b'1', b"", "target", 0o644);
     let bytes = archive.finish();
     TarArchive::new(bytes.as_slice())
-        .extract_in(
-            temp.path(),
-            ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
-        )
+        .extract_in(temp.path(), ExtractPolicy::default().allow_hard_links(true))
         .await
         .unwrap();
     assert_eq!(

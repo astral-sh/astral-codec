@@ -290,7 +290,7 @@ pub trait Archive: Sized {
     /// (the default on Unix) requires an initially empty destination. To move
     /// just part of the extracted tree, first select the directory to move
     /// with [`extract::Extracted::subtree`]. Hard links require opt-in through
-    /// [`extract::LinkPolicy`].
+    /// [`extract::ExtractPolicy::allow_hard_links`].
     ///
     /// Archived Unix permission modes are normalized rather than restored.
     /// When creating a regular file on Unix, the extractor requests mode

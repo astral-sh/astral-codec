@@ -414,7 +414,7 @@ impl PaxDecodePolicy {
     /// target file's contents.
     #[cfg_attr(
         feature = "fs",
-        doc = "See [`crate::extract::LinkPolicy::allow_hard_links`]."
+        doc = "See [`crate::extract::ExtractPolicy::allow_hard_links`]."
     )]
     pub fn allow_hardlink_linkdata(mut self, allow: bool) -> Self {
         self.allow_hardlink_linkdata = allow;
