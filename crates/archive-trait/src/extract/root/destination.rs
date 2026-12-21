@@ -113,14 +113,17 @@ impl Destination {
             return Ok(ancestor);
         };
         let directory = Arc::new(directory);
+        let mut evicted = None;
         if let Ok(mut directories) = self.directories.lock()
             && !directories.iter().any(|(name, _)| *name == path)
         {
             if directories.len() == CAPACITY {
-                directories.pop_front();
+                evicted = directories.pop_front();
             }
             directories.push_back((path, Arc::clone(&directory)));
         }
+        // Dropping the last reference closes the directory handle.
+        drop(evicted);
         Ok(directory)
     }
 
