@@ -1,12 +1,12 @@
 pub mod support;
 
+#[cfg(unix)]
+use std::io;
 use std::path::Path;
-#[cfg(unix)]
-use std::{io, os::unix::net::UnixListener};
 
-use support::{ArchiveBuilder, single_pax_member};
 #[cfg(unix)]
-use support::{pax_record, symlink_dir, symlink_file};
+use support::pax_record;
+use support::{ArchiveBuilder, single_pax_member};
 #[cfg(not(unix))]
 use tar_codec::ExtractPolicyViolation;
 use tar_codec::{
@@ -27,6 +27,9 @@ async fn preserves_safe_symlink_chains_and_forward_references() {
         .ustar("dir/file", b'0', b"ok", "", 0o644)
         .ustar("dir/one", b'2', b"", "file", 0o644)
         .ustar("dir/exact", b'2', b"", "./file", 0o644)
+        .ustar("dir/up", b'2', b"", "..", 0o644)
+        .ustar("root", b'2', b"", ".", 0o644)
+        .ustar("directory", b'2', b"", "dir", 0o644)
         .ustar("two", b'2', b"", "dir/one", 0o644)
         .ustar("forward", b'2', b"", "later", 0o644)
         .ustar("later", b'0', b"later", "", 0o644);
@@ -38,6 +41,9 @@ async fn preserves_safe_symlink_chains_and_forward_references() {
     for (path, target) in [
         ("dir/one", "file"),
         ("dir/exact", "./file"),
+        ("dir/up", ".."),
+        ("root", "."),
+        ("directory", "dir"),
         ("two", "dir/one"),
         ("forward", "later"),
     ] {
@@ -57,85 +63,35 @@ async fn preserves_safe_symlink_chains_and_forward_references() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn preserves_dangling_symlink_chains_by_default() {
-    let temp = tempdir().unwrap();
-    let destination = temp.path().join("dangling");
-    std::fs::create_dir_all(destination.join("ambient")).unwrap();
-    let bytes = single_pax_member("link", b'2', b"", "ambient/missing", 0o644);
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, ExtractPolicy::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_link(destination.join("link")).unwrap(),
-        Path::new("ambient/missing")
-    );
-
-    let destination = temp.path().join("dangling-chain");
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .ustar("one", b'2', b"", "two", 0o644)
-        .ustar("two", b'2', b"", "missing", 0o644);
-    let bytes = archive.finish();
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, ExtractPolicy::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_link(destination.join("one")).unwrap(),
-        Path::new("two")
-    );
-    assert_eq!(
-        std::fs::read_link(destination.join("two")).unwrap(),
-        Path::new("missing")
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn preserves_directory_required_symlink_targets_and_rejects_file_targets() {
+async fn preserves_symlink_targets_without_resolving_them() {
     let temp = tempdir().expect("temporary directory should be created");
-    let policy = ExtractPolicy::default();
-    for (case, target) in [("separator", "target/"), ("dot", "target/.")] {
-        let destination = temp.path().join(format!("directory-{case}"));
-        let mut archive = ArchiveBuilder::new();
+    let links = [
+        ("one", "two"),
+        ("two", "missing"),
+        ("blocked", "file/child"),
+        ("separator", "file/"),
+        ("dot", "file/."),
+        ("a", "b"),
+        ("b", "a"),
+        ("growing", "growing/x"),
+    ];
+    let mut archive = ArchiveBuilder::new();
+    archive.ustar("file", b'0', b"contents", "", 0o644);
+    for (path, target) in links {
         archive
-            .ustar("target", b'5', b"", "", 0o755)
             .pax(b'x', &pax_record(PaxKeyword::LinkPath, target))
-            .ustar("link", b'2', b"", "ignored", 0o644);
-        let bytes = archive.finish();
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, policy)
-            .await
-            .expect("directory-required target should resolve to a directory");
+            .ustar(path, b'2', b"", "ignored", 0o644);
+    }
+    TarArchive::new(archive.finish().as_slice())
+        .extract_in(temp.path(), ExtractPolicy::default())
+        .await
+        .expect("unresolvable targets should be preserved literally");
+    for (path, target) in links {
         assert_eq!(
-            std::fs::read_link(destination.join("link"))
+            std::fs::read_link(temp.path().join(path))
                 .expect("symbolic link should be readable")
                 .as_os_str(),
             Path::new(target).as_os_str()
-        );
-
-        let destination = temp.path().join(format!("file-{case}"));
-        let mut archive = ArchiveBuilder::new();
-        archive
-            .ustar("target", b'0', b"contents", "", 0o644)
-            .pax(b'x', &pax_record(PaxKeyword::LinkPath, target))
-            .ustar("link", b'2', b"", "ignored", 0o644);
-        let bytes = archive.finish();
-        assert!(matches!(
-            TarArchive::new(bytes.as_slice())
-                .extract_in(&destination, policy)
-                .await,
-            Err(ExtractError::InvalidLink {
-                reason: "target path suffix requires a directory",
-                ..
-            })
-        ));
-        assert!(!destination.join("link").exists());
-        assert_eq!(
-            std::fs::read(destination.join("target"))
-                .expect("previous target payload should remain"),
-            b"contents"
         );
     }
 }
@@ -164,168 +120,6 @@ async fn rejects_ambiguous_parent_directory_traversal_in_pax_symlink_targets() {
         })
     ));
     assert!(!destination.join("link").exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn default_preserves_links_to_missing_root_and_directory_targets() {
-    let temp = tempdir().unwrap();
-    for (case, target, directory_target) in [
-        ("missing", "missing", false),
-        ("root", ".", false),
-        ("directory", "directory", true),
-    ] {
-        let destination = temp.path().join(case);
-        let bytes = if directory_target {
-            let mut archive = ArchiveBuilder::new();
-            archive
-                .ustar("directory", b'5', b"", "", 0o755)
-                .ustar("link", b'2', b"", target, 0o644);
-            archive.finish()
-        } else {
-            single_pax_member("link", b'2', b"", target, 0o644)
-        };
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_link(destination.join("link")).unwrap(),
-            Path::new(target)
-        );
-    }
-
-    let destination = temp.path().join("directory-required-file");
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .ustar("file", b'0', b"contents", "", 0o644)
-        .ustar("link", b'2', b"", "file/", 0o644);
-    let bytes = archive.finish();
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "target path suffix requires a directory",
-            ..
-        })
-    ));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn targets_blocked_by_archive_files_are_dangling() {
-    let temp = tempdir().unwrap();
-    let mut archive = ArchiveBuilder::new();
-    archive.ustar("file", b'0', b"contents", "", 0o644).ustar(
-        "link",
-        b'2',
-        b"",
-        "file/child",
-        0o644,
-    );
-    let bytes = archive.finish();
-    TarArchive::new(bytes.as_slice())
-        .extract_in(temp.path().join("allow"), ExtractPolicy::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_link(temp.path().join("allow/link")).unwrap(),
-        Path::new("file/child")
-    );
-
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(
-                temp.path().join("deny"),
-                ExtractPolicy::default()
-                    .link_policy(LinkPolicy::default().allow_missing_targets(false)),
-            )
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "target does not exist",
-            ..
-        })
-    ));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn missing_targets_can_be_forbidden() {
-    let temp = tempdir().expect("temporary directory should be created");
-    let destination = temp.path();
-    std::fs::write(destination.join("file"), b"ambient").expect("file should be created");
-    std::fs::create_dir(destination.join("directory")).expect("directory should be created");
-    let existing_links = [
-        ("dangling-link", "missing"),
-        ("directory-link", "directory"),
-        ("file-link", "file"),
-    ];
-    for (path, target) in existing_links {
-        symlink_file(target, destination.join(path)).expect("ambient link should be created");
-    }
-
-    let default_policy = ExtractPolicy::default();
-    let require_target =
-        default_policy.link_policy(LinkPolicy::default().allow_missing_targets(false));
-    let bytes = single_pax_member("link", b'2', b"", "file", 0o644);
-    TarArchive::new(bytes.as_slice())
-        .extract_in(destination, require_target)
-        .await
-        .expect("the existing file should satisfy the target requirement");
-    assert_eq!(
-        std::fs::read_link(destination.join("link")).expect("link should be readable"),
-        Path::new("file")
-    );
-
-    for (index, target) in [
-        "missing",
-        "file/child",
-        "dangling-link",
-        "directory-link/missing",
-        "file-link/child",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let link = format!("dangling-{index}");
-        let bytes = single_pax_member(&link, b'2', b"", target, 0o644);
-        let path = destination.join(link);
-        assert!(
-            matches!(
-                TarArchive::new(bytes.as_slice())
-                    .extract_in(destination, require_target)
-                    .await,
-                Err(ExtractError::InvalidLink {
-                    reason: "target does not exist",
-                    ..
-                })
-            ),
-            "{target}"
-        );
-        assert!(
-            matches!(
-                std::fs::symlink_metadata(&path),
-                Err(error) if error.kind() == io::ErrorKind::NotFound
-            ),
-            "{target}"
-        );
-        TarArchive::new(bytes.as_slice())
-            .extract_in(destination, default_policy)
-            .await
-            .expect("default policy should preserve the dangling link");
-        assert_eq!(
-            std::fs::read_link(path).expect("link should be readable"),
-            Path::new(target)
-        );
-    }
-
-    for (path, target) in existing_links {
-        assert_eq!(
-            std::fs::read_link(destination.join(path)).expect("ambient link should be readable"),
-            Path::new(target)
-        );
-    }
 }
 
 #[cfg(not(unix))]
@@ -362,292 +156,52 @@ async fn symlink_members_fail_by_default_on_unsupported_platforms() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlink_graph_resolution_budget_is_shared_across_links() {
-    let temp = tempdir().unwrap();
-    let destination = temp.path().join("out");
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .pax(
-            b'x',
-            &pax_record(
-                PaxKeyword::LinkPath,
-                &format!("missing/{}leaf", "x/".repeat(300)),
-            ),
-        )
-        .ustar("chain", b'2', b"", "fallback", 0o644);
-    for index in 0..128 {
-        archive.ustar(&format!("alias-{index}"), b'2', b"", "chain", 0o644);
-    }
-    let bytes = archive.finish();
-
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "symbolic-link target resolution work limit exceeded",
-            ..
-        })
-    ));
-    assert!(!destination.join("chain").exists());
-    assert!(!destination.join("alias-0").exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn preserves_links_to_pre_existing_files_and_directories_by_default() {
+async fn preserving_symlinks_requires_an_initially_empty_destination() {
     let temp = tempdir().expect("temporary directory should be created");
-    std::fs::write(temp.path().join("file"), b"ambient").expect("file should be created");
-    std::fs::create_dir(temp.path().join("dir")).expect("directory should be created");
+    std::fs::write(temp.path().join("link"), b"keep").expect("ambient file should be created");
     let mut archive = ArchiveBuilder::new();
     archive
-        .ustar("file-link", b'2', b"", "file", 0o644)
-        .ustar("dir-link", b'2', b"", "dir", 0o644);
-    TarArchive::new(archive.finish().as_slice())
-        .extract_in(temp.path(), ExtractPolicy::default())
-        .await
-        .expect("links to existing entries should be preserved");
-    assert_eq!(
-        std::fs::read(temp.path().join("file-link")).expect("file should be readable"),
-        b"ambient"
-    );
-    assert!(temp.path().join("dir-link").is_dir());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn native_links_allow_ambient_non_regular_targets() {
-    let temp = tempdir().unwrap();
-    let destination = temp.path().join("out");
-    std::fs::create_dir(&destination).unwrap();
-    let _socket = UnixListener::bind(destination.join("socket")).unwrap();
-    let bytes = single_pax_member("link", b'2', b"", "socket", 0o644);
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, ExtractPolicy::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_link(destination.join("link")).unwrap(),
-        Path::new("socket")
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn ambient_link_components_must_resolve_beneath_the_root() {
-    let temp = tempdir().unwrap();
-    let policy = ExtractPolicy::default();
-
-    let destination = temp.path().join("contained-leaf");
-    std::fs::create_dir(&destination).unwrap();
-    std::fs::write(destination.join("target"), b"inside").unwrap();
-    symlink_file(Path::new("target"), destination.join("ambient-link")).unwrap();
-    let bytes = single_pax_member("alias", b'2', b"", "ambient-link", 0o644);
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, policy)
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_link(destination.join("alias")).unwrap(),
-        Path::new("ambient-link")
-    );
-
-    let destination = temp.path().join("contained-intermediate");
-    std::fs::create_dir_all(destination.join("target")).unwrap();
-    std::fs::write(destination.join("target/file"), b"inside").unwrap();
-    symlink_dir(Path::new("target"), destination.join("ambient-link")).unwrap();
-    let bytes = single_pax_member("alias", b'2', b"", "ambient-link/file", 0o644);
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, policy)
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_link(destination.join("alias")).unwrap(),
-        Path::new("ambient-link/file")
-    );
-
-    let destination = temp.path().join("leaf");
-    let outside = temp.path().join("outside-file");
-    std::fs::create_dir(&destination).unwrap();
-    std::fs::write(&outside, b"outside").unwrap();
-    symlink_file(&outside, destination.join("ambient-link")).unwrap();
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .ustar("safe", b'0', b"safe", "", 0o644)
-        .pax(b'x', &pax_record(PaxKeyword::LinkPath, "ambient-link"))
-        .ustar("alias", b'2', b"", "safe", 0o644);
-    let bytes = archive.finish();
-    assert!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, policy)
-            .await
-            .is_err()
-    );
-    assert!(!destination.join("alias").exists());
-    assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
-
-    let destination = temp.path().join("intermediate");
-    let outside = temp.path().join("outside-directory");
-    std::fs::create_dir(&destination).unwrap();
-    std::fs::create_dir(&outside).unwrap();
-    std::fs::write(outside.join("file"), b"outside").unwrap();
-    symlink_dir(&outside, destination.join("ambient-link")).unwrap();
-    let bytes = single_pax_member("alias", b'2', b"", "ambient-link/file", 0o644);
-    assert!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, policy)
-            .await
-            .is_err()
-    );
-    assert!(!destination.join("alias").exists());
-
-    // The cycle only exists once the archive's link has been created.
-    let destination = temp.path().join("cycle");
-    std::fs::create_dir(&destination).expect("destination should be created");
-    symlink_file("alias", destination.join("ambient-link"))
-        .expect("ambient link should be created");
-    let bytes = single_pax_member("alias", b'2', b"", "ambient-link", 0o644);
+        .ustar("file", b'0', b"contents", "", 0o644)
+        .ustar("link", b'2', b"", "file", 0o644);
     assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, policy)
+        TarArchive::new(archive.finish().as_slice())
+            .extract_in(temp.path(), ExtractPolicy::default())
             .await,
-        Err(ExtractError::Filesystem { operation: "resolve extracted symbolic link", path, .. })
-            if path == Path::new("alias")
+        Err(ExtractError::InvalidLink { path, .. }) if path == Path::new("link")
     ));
+    assert_eq!(
+        std::fs::read(temp.path().join("file")).expect("earlier file should remain"),
+        b"contents"
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("link")).expect("ambient file should remain"),
+        b"keep"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn preserves_links_to_reused_directories_and_their_extracted_children() {
+async fn rejects_symlink_targets_above_the_root() {
     let temp = tempdir().expect("temporary directory should be created");
-    let destination = temp.path();
-    for directory in ["declared", "implicit"] {
-        std::fs::create_dir(destination.join(directory)).expect("directory should be created");
+    for (path, target) in [("link", "../outside"), ("dir/./link", "../../outside")] {
+        let bytes = single_pax_member(path, b'2', b"", target, 0o644);
+        assert!(matches!(
+            TarArchive::new(bytes.as_slice())
+                .extract_in(temp.path(), ExtractPolicy::default())
+                .await,
+            Err(ExtractError::UnsafePath { .. })
+        ));
+        assert!(!temp.path().join(path).is_symlink());
     }
-    let mut archive = ArchiveBuilder::new();
-    archive.ustar("declared", b'5', b"", "", 0o755);
-    archive.ustar("directory-link", b'2', b"", "declared", 0o644);
-    archive
-        .ustar("implicit/file", b'0', b"archive", "", 0o644)
-        .ustar("file-link", b'2', b"", "implicit/file", 0o644);
-    TarArchive::new(archive.finish().as_slice())
-        .extract_in(destination, ExtractPolicy::default())
-        .await
-        .expect("links to the reused directory and extracted file should be preserved");
-    assert!(destination.join("directory-link").is_dir());
-    assert_eq!(
-        std::fs::read_link(destination.join("file-link")).expect("link should be readable"),
-        Path::new("implicit/file")
-    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlink_graphs_allow_finite_expansion_and_reject_cycles_and_escapes() {
-    let temp = tempdir().unwrap();
-    let destination = temp.path().join("finite");
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .ustar("file", b'0', b"ok", "", 0o644)
-        .ustar("a", b'2', b"", "file", 0o644)
-        .ustar("b", b'2', b"", "a", 0o644);
-    let bytes = archive.finish();
-    TarArchive::new(bytes.as_slice())
-        .extract_in(&destination, ExtractPolicy::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(destination.join("b")).unwrap(),
-        "ok"
-    );
-    assert_eq!(
-        std::fs::read_link(destination.join("a")).unwrap(),
-        Path::new("file")
-    );
-    assert_eq!(
-        std::fs::read_link(destination.join("b")).unwrap(),
-        Path::new("a")
-    );
-
-    for (case, first_target, second_target, expansion_limit) in [
-        ("cycle", "b", "a", false),
-        ("growing-cycle", "b/x", "a/y", true),
-    ] {
-        let destination = temp.path().join(case);
-        let mut archive = ArchiveBuilder::new();
-        archive.ustar("a", b'2', b"", first_target, 0o644).ustar(
-            "b",
-            b'2',
-            b"",
-            second_target,
-            0o644,
-        );
-        let bytes = archive.finish();
-        let error = TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, ExtractError::InvalidLink { .. }));
-        if expansion_limit {
-            assert!(matches!(
-                error,
-                ExtractError::InvalidLink {
-                    reason: "symbolic-link target expansion limit exceeded",
-                    ..
-                }
-            ));
-        }
-        assert!(!destination.join("a").exists());
-        assert!(!destination.join("b").exists());
-    }
-
-    let destination = temp.path().join("growing-cycle-work-limit");
-    let suffix = "x".repeat(512);
-    let mut archive = ArchiveBuilder::new();
-    archive
-        .pax(
-            b'x',
-            &pax_record(PaxKeyword::LinkPath, &format!("b/{suffix}")),
-        )
-        .ustar("a", b'2', b"", "fallback", 0o644)
-        .pax(
-            b'x',
-            &pax_record(PaxKeyword::LinkPath, &format!("a/{suffix}")),
-        )
-        .ustar("b", b'2', b"", "fallback", 0o644);
-    let bytes = archive.finish();
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "symbolic-link target resolution work limit exceeded",
-            ..
-        })
-    ));
-    assert!(!destination.join("a").exists());
-    assert!(!destination.join("b").exists());
-
-    let destination = temp.path().join("escape");
-    let bytes = single_pax_member("link", b'2', b"", "../outside", 0o644);
-    assert!(matches!(
-        TarArchive::new(bytes.as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
-            .await,
-        Err(ExtractError::UnsafePath { .. })
-    ));
-    assert!(!destination.join("link").exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn overwritten_pending_symlinks_do_not_affect_installation_or_resolution() {
+async fn overwriting_a_dangling_symlink_preserves_links_to_it() {
     let temp = tempdir().unwrap();
     let destination = temp.path().join("out");
     let mut archive = ArchiveBuilder::new();
     archive
-        .ustar("obsolete", b'2', b"", "missing", 0o644)
-        .ustar("obsolete", b'0', b"file", "", 0o644)
         .ustar("alias", b'2', b"", "target", 0o644)
         .ustar("target", b'2', b"", "missing", 0o644)
         .ustar("target", b'0', b"target", "", 0o644);
@@ -656,10 +210,6 @@ async fn overwritten_pending_symlinks_do_not_affect_installation_or_resolution()
         .extract_in(&destination, ExtractPolicy::default())
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read(destination.join("obsolete")).unwrap(),
-        b"file"
-    );
     assert_eq!(std::fs::read(destination.join("alias")).unwrap(), b"target");
     assert_eq!(
         std::fs::read_link(destination.join("alias")).unwrap(),
@@ -705,7 +255,7 @@ fn is_case_insensitive(directory: &Path) -> bool {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn case_folded_deferred_symlinks_honor_overwrite_policy() {
+async fn case_folded_symlinks_honor_overwrite_policy() {
     let temp = tempdir().expect("temporary directory should be created");
     if !is_case_insensitive(temp.path()) {
         return;
@@ -757,7 +307,8 @@ async fn case_folded_deferred_symlinks_honor_overwrite_policy() {
         .ustar("file-A", b'2', b"", "first", 0o644)
         .ustar("file-a", b'0', b"later", "", 0o644)
         .ustar("directory-A", b'2', b"", "first", 0o644)
-        .ustar("directory-a", b'5', b"", "", 0o755);
+        .ustar("directory-a", b'5', b"", "", 0o755)
+        .ustar("directory-A/child", b'0', b"child", "", 0o644);
     let bytes = archive.finish();
 
     let destination = temp.path().join("later-non-links");
@@ -770,7 +321,7 @@ async fn case_folded_deferred_symlinks_honor_overwrite_policy() {
             .expect("later case-folded file should be readable"),
         b"later"
     );
-    assert!(destination.join("directory-A").is_dir());
+    assert!(destination.join("directory-a/child").is_file());
 
     let destination = temp.path().join("no-cross-kind-overwrites");
     assert!(matches!(
@@ -780,12 +331,12 @@ async fn case_folded_deferred_symlinks_honor_overwrite_policy() {
                 ExtractPolicy::default().allow_overwrites(false),
             )
             .await,
-        Err(ExtractError::PathCollision { path }) if path == Path::new("file-A")
+        Err(ExtractError::PathCollision { path }) if path == Path::new("file-a")
     ));
     assert_eq!(
-        std::fs::read(destination.join("file-a"))
-            .expect("later file should remain after the collision"),
-        b"later"
+        std::fs::read_link(destination.join("file-A"))
+            .expect("earlier symlink should remain after the collision"),
+        Path::new("first")
     );
 }
 
@@ -798,31 +349,42 @@ async fn case_folded_symlink_parents_and_targets_cannot_escape() {
     }
 
     let mut archive = ArchiveBuilder::new();
-    archive
-        .ustar("nest/MAP", b'2', b"", ".", 0o644)
-        .ustar("nest/map/door", b'2', b"", "../..", 0o644)
-        .ustar("NEST/mAp", b'2', b"", "..", 0o644);
+    archive.ustar("nest/MAP", b'2', b"", ".", 0o644).ustar(
+        "nest/map/door",
+        b'2',
+        b"",
+        "../..",
+        0o644,
+    );
     let destination = temp.path().join("aliased-parent");
     assert!(matches!(
         TarArchive::new(archive.finish().as_slice())
             .extract_in(&destination, ExtractPolicy::default())
             .await,
-        Err(ExtractError::Filesystem { path, .. }) if path == Path::new("nest/map")
+        Err(ExtractError::PathCollision { path }) if path == Path::new("nest/map")
     ));
+    assert!(destination.join("nest/MAP").is_symlink());
     assert!(!destination.join("nest/door").is_symlink());
 
-    let destination = temp.path().join("aliased-target");
-    std::fs::create_dir(&destination).expect("destination should be created");
-    symlink_file("..", destination.join("up")).expect("ambient link should be created");
+    // The archive still records `dir/f` as a file. Hard-linking the symlink
+    // inode at the root would let its `..` target escape the destination.
+    let destination = temp.path().join("aliased-hard-link");
     let mut archive = ArchiveBuilder::new();
     archive
-        .ustar("door", b'2', b"", "map/up", 0o644)
-        .ustar("MAP", b'2', b"", ".", 0o644);
+        .ustar("dir/f", b'0', b"original", "", 0o644)
+        .ustar("dir/F", b'2', b"", "..", 0o644)
+        .ustar("alias", b'1', b"", "dir/f", 0o644);
+    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
     assert!(matches!(
         TarArchive::new(archive.finish().as_slice())
-            .extract_in(&destination, ExtractPolicy::default())
+            .extract_in(&destination, policy)
             .await,
-        Err(ExtractError::Filesystem { path, .. }) if path == Path::new("door")
+        Err(ExtractError::InvalidLink { path, .. }) if path == Path::new("alias")
+    ));
+    assert!(destination.join("dir/f").is_symlink());
+    assert!(matches!(
+        destination.join("alias").symlink_metadata(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
     ));
 }
 

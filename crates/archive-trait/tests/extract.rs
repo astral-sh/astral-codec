@@ -2,7 +2,7 @@ pub mod support;
 
 use std::{collections::VecDeque, io::Read as _, path::Path, sync::mpsc, time::Duration};
 #[cfg(unix)]
-use std::{env, fs::File, os::unix::fs::PermissionsExt as _, process::Command};
+use std::{env, fs::File, iter, os::unix::fs::PermissionsExt as _, process::Command};
 
 use archive_trait::{
     Archive, ExtractError, ExtractPolicyViolation, Member, SpecialKind,
@@ -71,18 +71,12 @@ async fn extracts_common_members_and_streams_payload_sizes() {
     let buffered_boundary = patterned_payload(BUFFERED_BOUNDARY_BYTES);
     let large = patterned_payload(STREAMING_PAYLOAD_BYTES);
     let archive = TestArchive::new([
-        // Both write paths must release older cached handles before replacing
-        // empty directories; Windows does not share directory delete access.
-        entry::directory("same"),
-        entry::directory("large"),
         entry::directory("bin"),
         entry::executable("bin/tool", b"run"),
         entry::file("same", b"old"),
         entry::file("same", b"new"),
         entry::file("empty", b""),
         entry::file("unicodé/文件", b"utf8"),
-        entry::directory("small"),
-        entry::directory("large"),
         entry::file("small", small.clone()),
         entry::file("buffered-boundary", buffered_boundary.clone()),
         entry::file("large", large.clone()),
@@ -394,34 +388,6 @@ async fn payload_errors_flush_prior_files_before_returning() {
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn pending_symlink_limit_includes_overwritten_links() {
-    let temp = tempdir().expect("temporary directory should be created");
-    let target = "x".repeat(usize::from(u16::MAX));
-    // The two target strings plus the record take just over 128 KiB per link.
-    // The 64th reservation exceeds 8 MiB even when every link has the same name.
-    let links = (0..63).map(|_| entry::symbolic_link("p", &target));
-    let archive = TestArchive::new(links.chain([
-        entry::file("p", b"kept"),
-        entry::symbolic_link("p", &target),
-    ]));
-
-    assert!(matches!(
-        archive
-            .extract_in(temp.path(), ExtractPolicy::default())
-            .await,
-        Err(ExtractError::InvalidLink {
-            reason: "pending symbolic-link storage limit exceeded",
-            ..
-        })
-    ));
-    assert_eq!(
-        std::fs::read(temp.path().join("p")).expect("file should survive rejected overwrite"),
-        b"kept"
-    );
-}
-
 #[tokio::test]
 async fn rejects_invalid_destinations_unsafe_special_and_colliding_members() {
     let temp = tempdir().expect("temporary directory should be created");
@@ -478,6 +444,17 @@ async fn rejects_invalid_destinations_unsafe_special_and_colliding_members() {
         Err(ExtractError::PathCollision { path }) if path == Path::new("file")
     ));
 
+    for size in [0, STREAMING_PAYLOAD_BYTES] {
+        let destination = temp.path().join(format!("empty-directory-{size}"));
+        let archive =
+            TestArchive::new([entry::directory("same"), entry::file("same", vec![0; size])]);
+        assert!(matches!(
+            archive.extract_in(&destination, ExtractPolicy::default()).await,
+            Err(ExtractError::PathCollision { path }) if path == Path::new("same")
+        ));
+        assert!(destination.join("same").is_dir());
+    }
+
     // A parent-directory failure must preserve earlier files and discard the
     // following batch, even if its files have already been buffered.
     let destination = temp.path().join("parent-collision");
@@ -516,11 +493,18 @@ async fn archive_errors_flush_prior_buffered_files() {
     let destination = temp.path().join("partial");
     // Leave one batch in flight and more validated files waiting to be written.
     let files = (0..FILE_COUNT).map(|index| entry::file(&format!("created-{index}"), b"kept"));
+    #[cfg(unix)]
+    let files = iter::once(entry::symbolic_link("link", "created-0")).chain(files);
     let result = TestArchive::new(files.chain([entry::error()]))
         .extract_in(&destination, ExtractPolicy::default())
         .await;
 
     assert!(matches!(result, Err(ExtractError::Archive(_))));
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_link(destination.join("link")).expect("prior symlink should remain"),
+        Path::new("created-0")
+    );
     for index in 0..FILE_COUNT {
         assert_eq!(
             std::fs::read(destination.join(format!("created-{index}")))

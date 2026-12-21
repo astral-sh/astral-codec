@@ -90,8 +90,9 @@ async fn link_policies_reject_or_skip_without_creating_links() {
     }
 
     let destination = temp.path().join("skipped");
+    std::fs::create_dir(&destination).expect("destination should be created");
+    std::fs::write(destination.join("same"), b"keep").expect("ambient file should be created");
     TestArchive::new([
-        entry::file("same", b"keep"),
         entry::symbolic_link("same", "missing"),
         entry::symbolic_link("skipped", "missing"),
     ])

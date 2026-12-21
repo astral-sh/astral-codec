@@ -286,9 +286,10 @@ pub trait Archive: Sized {
     ///
     /// This method requires the `fs` feature.
     ///
-    /// `destination` is created if it does not already exist. Symbolic links
-    /// are preserved by default on platforms that support native creation;
-    /// hard links require explicit opt-in through [`extract::LinkPolicy`].
+    /// Extraction creates `destination` if needed. Preserving symbolic links
+    /// (the default on Unix) requires an initially empty destination. Keep the
+    /// whole tree together when moving it, since a relative link can point
+    /// outside a subtree. Hard links require opt-in through [`extract::LinkPolicy`].
     ///
     /// Archived Unix permission modes are normalized rather than restored.
     /// When creating a regular file on Unix, the extractor requests mode
@@ -389,7 +390,7 @@ pub enum ExtractError<E> {
         /// Unsupported special-file kind.
         kind: SpecialKind,
     },
-    /// A symbolic or hard link cannot be safely resolved.
+    /// A symbolic or hard link cannot be extracted safely.
     #[error("at byte {position}: invalid link {path} -> {target:?}: {reason}")]
     InvalidLink {
         /// Source member position.

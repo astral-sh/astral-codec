@@ -6,12 +6,10 @@
 mod buffered;
 
 use std::{
-    borrow::Cow,
-    collections::HashSet,
     fs as std_fs, io,
     marker::PhantomData,
     mem,
-    path::{MAIN_SEPARATOR, Path, PathBuf},
+    path::{MAIN_SEPARATOR, Path},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -45,9 +43,9 @@ use self::buffered::{
     write_buffered_files,
 };
 use super::{
-    LinkPolicy,
+    ExtractPolicy, SymlinkPolicy,
     path::{
-        ExtractMember, NormalizedPath, has_directory_suffix, resolve_link_target,
+        ExtractMember, NormalizedPath, has_directory_suffix, resolve_hard_link_target,
         validate_symlink_target,
     },
 };
@@ -55,38 +53,6 @@ use crate::{
     ExtractError, MemberPayload,
     component_tree::{ComponentTree, NodeId, ROOT_NODE},
 };
-
-/// A symbolic link reserved until the completed archive graph can be validated.
-#[derive(Debug)]
-struct PendingSymlink {
-    entry: EntryId,
-    parent: EntryId,
-    path: NormalizedPath,
-    position: u64,
-    target: String,
-    resolved_target: NormalizedPath,
-    requires_directory: bool,
-}
-
-impl PendingSymlink {
-    fn error<E>(&self, reason: &'static str) -> ExtractError<E> {
-        ExtractError::invalid_link(
-            self.position,
-            self.path.to_path_buf(),
-            self.target.clone(),
-            reason,
-        )
-    }
-}
-
-// Bound all deferred link records and their strings, including superseded links.
-const MAX_PENDING_SYMLINK_BYTES: usize = 8 * 1024 * 1024;
-
-// Bound substitutions and cumulative path work while validating the archive graph.
-const MAX_SYMLINK_EXPANSIONS: usize = 256;
-const MAX_SYMLINK_RESOLUTION_WORK_BYTES: usize = 8 * 1024 * 1024;
-const SYMLINK_RESOLUTION_LIMIT_EXCEEDED: &str =
-    "symbolic-link target resolution work limit exceeded";
 
 // Small files are validated in memory and written in one blocking task.
 const BUFFERED_PAYLOAD_MAX_BYTES: usize = 1024 * 1024;
@@ -105,7 +71,7 @@ const STREAMING_PAYLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 enum ExtractedEntry {
     File,
     Directory,
-    Symlink { index: usize },
+    Symlink,
 }
 
 type EntryId = NodeId;
@@ -120,21 +86,9 @@ impl EntryTree {
         Self(ComponentTree::new(Some(ExtractedEntry::Directory)))
     }
 
-    fn child(&self, parent: EntryId, component: &str) -> Option<EntryId> {
-        self.0.child(parent, component)
-    }
-
     fn ensure_child(&mut self, parent: EntryId, component: &str) -> EntryId {
         self.0
             .ensure_child_with(parent, component, || component.into())
-    }
-
-    fn find(&self, path: &NormalizedPath) -> Option<EntryId> {
-        let mut entry = ROOT_ENTRY;
-        for component in path.components() {
-            entry = self.child(entry, component)?;
-        }
-        Some(entry)
     }
 
     fn state(&self, entry: EntryId) -> Option<ExtractedEntry> {
@@ -142,19 +96,16 @@ impl EntryTree {
     }
 
     fn state_for_path(&self, path: &NormalizedPath) -> Option<ExtractedEntry> {
-        self.find(path).and_then(|entry| self.state(entry))
+        let entry = path
+            .components()
+            .try_fold(ROOT_ENTRY, |parent, component| {
+                self.0.child(parent, component)
+            })?;
+        self.state(entry)
     }
 
     fn set_state(&mut self, entry: EntryId, state: ExtractedEntry) {
         self.0.set_state(entry, state);
-    }
-
-    fn clear_state(&mut self, entry: EntryId) {
-        self.0.clear_state(entry);
-    }
-
-    fn has_active_children(&self, entry: EntryId) -> bool {
-        self.0.has_active_children(entry)
     }
 }
 
@@ -226,13 +177,9 @@ impl DirectoryHandles {
             .find_map(|(cached, directory)| (*cached == entry).then_some(directory))
     }
 
-    fn remove(&mut self, entry: EntryId) {
-        self.0.retain(|(cached, _)| *cached != entry);
-    }
-
     fn insert(&mut self, entry: EntryId, parent: EntryId, directory: Arc<Dir>) {
         const CAPACITY: usize = 8;
-        self.remove(entry);
+        self.0.retain(|(cached, _)| *cached != entry);
         // A parent used to create siblings should outlive their leaf handles.
         if let Some(position) = self.0.iter().position(|(cached, _)| *cached == parent) {
             let parent = self.0.remove(position);
@@ -255,9 +202,8 @@ pub(super) struct ExtractionRoot<E> {
     allow_overwrites: bool,
     /// The latest state recorded for every path encountered by the extraction.
     entries: EntryTree,
-    /// Append-only storage; duplicate paths invalidate earlier indices.
-    symlinks: Vec<PendingSymlink>,
-    pending_symlink_bytes: usize,
+    /// Whether we verified that the destination was empty before writing.
+    can_preserve_symlinks: bool,
     /// Validated files and their parents awaiting ordered creation in one blocking task.
     buffered_operations: Vec<BufferedOperation>,
     /// Total payload size retained by [`Self::buffered_operations`].
@@ -279,25 +225,6 @@ impl<E> Drop for ExtractionRoot<E> {
         self.buffered_file_cancellation
             .store(true, Ordering::Release);
     }
-}
-
-/// The filesystem shape of a fully resolved symbolic-link target, used to
-/// enforce directory-required path suffixes.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum TerminalKind {
-    /// The target exists and is a directory.
-    Directory,
-    /// The target exists and is not a directory.
-    NonDirectory,
-    /// The target does not yet exist.
-    Dangling,
-}
-
-/// The result of resolving a target through the archive's symbolic-link graph.
-enum ResolvedTarget {
-    Known(TerminalKind),
-    /// The archive graph has no entry for this path. Consult the filesystem.
-    Filesystem(NormalizedPath),
 }
 
 /// Streams a large payload into an already-created file.
@@ -335,7 +262,7 @@ impl<E> ExtractionRoot<E> {
     /// Opens or creates a real directory and anchors extraction to its capability.
     pub(super) async fn open(
         requested: &Path,
-        allow_overwrites: bool,
+        policy: ExtractPolicy,
         buffered_write_failed: Arc<Notify>,
     ) -> Result<Self, ExtractError<E>> {
         // Ignore trailing separators and `.` on named directories so the
@@ -346,7 +273,7 @@ impl<E> ExtractionRoot<E> {
             requested
         }
         .to_owned();
-        let directory = tokio::task::spawn_blocking(move || {
+        let (directory, can_preserve_symlinks) = tokio::task::spawn_blocking(move || {
             match std_fs::symlink_metadata(&destination) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -364,7 +291,14 @@ impl<E> ExtractionRoot<E> {
             if metadata_is_link(&metadata) || !metadata.is_dir() {
                 return Err(io::Error::other("destination is not a real directory"));
             }
-            Ok(Arc::new(directory))
+            // Probe before the first write. If we cannot establish emptiness,
+            // only members that need native symbolic links have to fail.
+            let can_preserve_symlinks = cfg!(unix)
+                && policy.link_policy.symlink_policy == SymlinkPolicy::Preserve
+                && directory
+                    .entries()
+                    .is_ok_and(|mut entries| entries.next().is_none());
+            Ok((Arc::new(directory), can_preserve_symlinks))
         })
         .await
         .map_err(ExtractError::<E>::BlockingTask)?
@@ -375,10 +309,9 @@ impl<E> ExtractionRoot<E> {
         Ok(Self {
             directory,
             directory_handles: DirectoryHandles::default(),
-            allow_overwrites,
+            allow_overwrites: policy.allow_overwrites,
             entries: EntryTree::new(),
-            symlinks: Vec::new(),
-            pending_symlink_bytes: 0,
+            can_preserve_symlinks,
             buffered_operations: Vec::new(),
             buffered_file_bytes: 0,
             buffered_file_task: None,
@@ -462,42 +395,32 @@ impl<E> ExtractionRoot<E> {
         Ok(())
     }
 
-    /// Reserves a symbolic link for validation after all members are read.
-    pub(super) async fn reserve_symlink(
+    /// Creates a symbolic link without consulting its target.
+    pub(super) async fn extract_symlink(
         &mut self,
         member: ExtractMember,
     ) -> Result<(), ExtractError<E>> {
         self.flush_buffered_files().await?;
-        let target = validate_symlink_target(member.position, &member.path, &member.link_target)?;
-        let retained = self.pending_symlink_bytes
-            + size_of::<PendingSymlink>()
-            + member.path.capacity()
-            + member.link_target.capacity()
-            + target.resolved_target.capacity();
-        if retained > MAX_PENDING_SYMLINK_BYTES {
+        if !self.can_preserve_symlinks {
             return Err(ExtractError::invalid_link(
                 member.position,
                 member.path.to_path_buf(),
                 member.link_target,
-                "pending symbolic-link storage limit exceeded",
+                "preserving symbolic links requires an initially empty destination",
             ));
         }
+        validate_symlink_target(member.position, &member.path, &member.link_target)?;
         let parent = self.ensure_parents(&member.path).await?;
-        let entry = self.entries.ensure_child(parent, leaf_name(&member.path));
-        self.replace_leaf(&member.path, entry, parent).await?;
-        let index = self.symlinks.len();
-        self.pending_symlink_bytes = retained;
-        self.entries
-            .set_state(entry, ExtractedEntry::Symlink { index });
-        self.symlinks.push(PendingSymlink {
-            entry,
+        self.replace_leaf(&member.path, parent).await?;
+        self.with_entry_parent(
+            "create symbolic link",
+            &member.path,
             parent,
-            path: member.path,
-            position: member.position,
-            target: member.link_target,
-            resolved_target: target.resolved_target,
-            requires_directory: target.requires_directory,
-        });
+            move |directory, path| create_symlink(directory, &member.link_target, path),
+        )
+        .await?;
+        let entry = self.entries.ensure_child(parent, leaf_name(&member.path));
+        self.entries.set_state(entry, ExtractedEntry::Symlink);
         Ok(())
     }
 
@@ -514,18 +437,17 @@ impl<E> ExtractionRoot<E> {
         chunk_buffer: &mut Vec<u8>,
     ) -> Result<(), ExtractError<E>> {
         self.flush_buffered_files().await?;
-        let target = resolve_link_target(
-            member.position,
-            "hard-link target",
-            &member.link_target,
-            &NormalizedPath::default(),
-        )?;
+        let target = resolve_hard_link_target(member.position, &member.link_target)?;
+        // An overwrite through a filesystem alias can change the leaf without
+        // changing this spelling's entry. Check both before linking the inode.
         let reason = if has_directory_suffix(&member.link_target) {
             Some("target path suffix requires a directory")
-        } else if !matches!(
-            self.entries.state_for_path(&target),
-            Some(ExtractedEntry::File)
-        ) {
+        } else if self.entries.state_for_path(&target) != Some(ExtractedEntry::File)
+            || !self
+                .metadata(&target, ROOT_ENTRY)
+                .await?
+                .is_some_and(|metadata| metadata.is_file() && !metadata_is_link(&metadata))
+        {
             Some("hard-link target is not a previously extracted file")
         } else if target == member.path {
             Some("hard-link target is the member path")
@@ -544,10 +466,13 @@ impl<E> ExtractionRoot<E> {
         }
         let parent = self.ensure_parents(&member.path).await?;
         let entry = self.entries.ensure_child(parent, leaf_name(&member.path));
-        self.replace_leaf(&member.path, entry, parent).await?;
-        self.with_root("create hard link", &member.path, move |directory, path| {
-            directory.hard_link(target.as_path(), directory, path)
-        })
+        self.replace_leaf(&member.path, parent).await?;
+        self.with_entry_parent(
+            "create hard link",
+            &member.path,
+            ROOT_ENTRY,
+            move |directory, path| directory.hard_link(target.as_path(), directory, path),
+        )
         .await?;
         self.entries.set_state(entry, ExtractedEntry::File);
         // The new path and target now share an inode. Writing through either
@@ -568,116 +493,6 @@ impl<E> ExtractionRoot<E> {
         }
     }
 
-    /// Validates active symbolic links against the complete graph, then creates them.
-    pub(super) async fn finalize_symlinks(
-        &mut self,
-        policy: LinkPolicy,
-    ) -> Result<(), ExtractError<E>> {
-        let mut links = Vec::with_capacity(self.symlinks.len());
-        let mut resolution_work_bytes = 0;
-        for (index, link) in self.symlinks.iter().enumerate() {
-            if self.entries.state(link.entry) != Some(ExtractedEntry::Symlink { index }) {
-                continue;
-            }
-            let target = self
-                .resolve_terminal(&link.resolved_target, &mut resolution_work_bytes)
-                .map_err(|reason| link.error(reason))?;
-            let kind = match target {
-                ResolvedTarget::Known(kind) => kind,
-                ResolvedTarget::Filesystem(path) => self.inspect_target(&path).await?,
-            };
-            if kind == TerminalKind::Dangling && !policy.allow_missing_targets {
-                return Err(link.error("target does not exist"));
-            }
-            if kind == TerminalKind::NonDirectory && link.requires_directory {
-                return Err(link.error("target path suffix requires a directory"));
-            }
-            links.push(index);
-        }
-
-        for &index in &links {
-            let (entry, parent, path, contents) = {
-                let link = &self.symlinks[index];
-                (
-                    link.entry,
-                    link.parent,
-                    link.path.clone(),
-                    link.target.clone(),
-                )
-            };
-            // The link target was validated at this depth. A filesystem alias
-            // must not redirect its parent to a previously published link.
-            if parent != ROOT_ENTRY {
-                let directory = self
-                    .with_root("open symbolic-link parent", &path.parent(), |root, path| {
-                        let mut directory = root.try_clone()?;
-                        for component in path {
-                            if metadata_is_link(&directory.symlink_metadata(component)?) {
-                                return Err(io::Error::other("symbolic link in parent path"));
-                            }
-                            directory = directory.open_dir(component)?;
-                        }
-                        Ok(directory)
-                    })
-                    .await?;
-                self.directory_handles
-                    .insert(parent, ROOT_ENTRY, Arc::new(directory));
-            }
-            match self
-                .try_create_symlink(&path, parent, contents.clone())
-                .await?
-            {
-                Ok(()) => continue,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(source) => {
-                    return Err(ExtractError::filesystem(
-                        "create symbolic link",
-                        path.to_path_buf(),
-                        source,
-                    ));
-                }
-            }
-
-            // Distinct archive paths can name the same filesystem leaf through
-            // case folding or Unicode normalization. Reservation flushes files
-            // and removes existing leaves, so a non-link found here belongs to
-            // a later archive member and already has precedence. A link can be
-            // an earlier deferred link, which this member may replace according
-            // to the normal overwrite policy.
-            self.check_replacement(&path, entry)?;
-            if let Some(metadata) = self.metadata(&path, parent).await? {
-                if !metadata_is_link(&metadata) {
-                    continue;
-                }
-                self.remove_leaf(&path, entry, parent, &metadata).await?;
-            }
-            self.try_create_symlink(&path, parent, contents)
-                .await?
-                .map_err(|source| {
-                    ExtractError::filesystem("create symbolic link", path.to_path_buf(), source)
-                })?;
-        }
-
-        // A later link can make a missing target reachable through a filesystem alias.
-        for index in links {
-            let link = &self.symlinks[index];
-            let exists = self
-                .with_root(
-                    "resolve extracted symbolic link",
-                    &link.path,
-                    |root, path| match root.try_exists(path) {
-                        Err(error) if error.kind() == io::ErrorKind::NotADirectory => Ok(false),
-                        result => result,
-                    },
-                )
-                .await?;
-            if !exists && !policy.allow_missing_targets {
-                return Err(link.error("target does not exist"));
-            }
-        }
-        Ok(())
-    }
-
     // Destination state transitions and replacement policy.
 
     /// Queues a fully validated payload for ordered creation in a bounded batch.
@@ -694,20 +509,13 @@ impl<E> ExtractionRoot<E> {
         };
         let parent = self.queue_parents(&shared_path).await?;
         let entry = self.entries.ensure_child(parent, leaf_name(path));
-        if matches!(
-            self.entries.state(entry),
-            Some(ExtractedEntry::Symlink { .. })
-        ) {
-            self.flush_buffered_files().await?;
-            self.replace_leaf(path, entry, parent).await?;
-        }
         if !self.buffered_operations.is_empty()
             && self.buffered_file_bytes.saturating_add(contents.len())
                 > BUFFERED_FILE_BATCH_MAX_BYTES
         {
             self.start_buffered_batch().await?;
         }
-        let replacement = if !self.can_replace(entry) {
+        let replacement = if !self.allow_overwrites {
             BufferedFileReplacement::Disallowed
         } else if self.entries.state(entry) == Some(ExtractedEntry::File) {
             BufferedFileReplacement::ExpectedFile
@@ -717,7 +525,6 @@ impl<E> ExtractionRoot<E> {
         self.buffered_file_bytes = self.buffered_file_bytes.saturating_add(contents.len());
         self.buffered_operations
             .push(BufferedOperation::File(BufferedFile {
-                entry,
                 parent,
                 path: shared_path,
                 executable,
@@ -800,25 +607,18 @@ impl<E> ExtractionRoot<E> {
         for (end, _) in path.match_indices(MAIN_SEPARATOR) {
             let entry = self.entries.ensure_child(parent, &path[start..end]);
             start = end + 1;
-            match self.entries.state(entry) {
-                Some(ExtractedEntry::Directory) => {}
-                Some(_) => {
-                    self.flush_buffered_files().await?;
-                    return Err(ExtractError::PathCollision {
-                        path: path[..end].into(),
-                    });
-                }
-                None => {
-                    self.buffered_operations.push(BufferedOperation::Directory {
-                        entry,
-                        parent,
-                        path: Arc::clone(path),
-                        end,
-                    });
-                    self.entries.set_state(entry, ExtractedEntry::Directory);
-                    if self.buffered_batch_is_full() {
-                        self.start_buffered_batch().await?;
-                    }
+            // Only directories are permanent. An explicit directory member
+            // may have replaced a file or link through a filesystem alias.
+            if self.entries.state(entry) != Some(ExtractedEntry::Directory) {
+                self.buffered_operations.push(BufferedOperation::Directory {
+                    entry,
+                    parent,
+                    path: Arc::clone(path),
+                    end,
+                });
+                self.entries.set_state(entry, ExtractedEntry::Directory);
+                if self.buffered_batch_is_full() {
+                    self.start_buffered_batch().await?;
                 }
             }
             parent = entry;
@@ -833,12 +633,6 @@ impl<E> ExtractionRoot<E> {
     ) -> Result<File, ExtractError<E>> {
         let parent = self.ensure_parents(path).await?;
         let entry = self.entries.ensure_child(parent, leaf_name(path));
-        if matches!(
-            self.entries.state(entry),
-            Some(ExtractedEntry::Symlink { .. })
-        ) {
-            self.replace_leaf(path, entry, parent).await?;
-        }
         let file = match self
             .open_file(
                 "create file",
@@ -851,7 +645,7 @@ impl<E> ExtractionRoot<E> {
             Ok(file) => file,
             Err(ExtractError::Filesystem { source, .. })
                 if source.kind() == io::ErrorKind::AlreadyExists
-                    && self.replace_leaf(path, entry, parent).await? =>
+                    && self.replace_leaf(path, parent).await? =>
             {
                 self.open_file(
                     "create file",
@@ -892,16 +686,8 @@ impl<E> ExtractionRoot<E> {
         parent: EntryId,
         purpose: DirectoryPurpose,
     ) -> Result<(), ExtractError<E>> {
-        if let Some(state) = self.entries.state(entry) {
-            if state == ExtractedEntry::Directory {
-                return Ok(());
-            }
-            if purpose == DirectoryPurpose::ImplicitParent {
-                return Err(ExtractError::PathCollision {
-                    path: path.to_path_buf(),
-                });
-            }
-            self.replace_leaf(path, entry, parent).await?;
+        if self.entries.state(entry) == Some(ExtractedEntry::Directory) {
+            return Ok(());
         }
 
         let create_error =
@@ -933,7 +719,7 @@ impl<E> ExtractionRoot<E> {
                 path: path.to_path_buf(),
             });
         }
-        self.replace_leaf(path, entry, parent).await?;
+        self.replace_leaf(path, parent).await?;
         let directory = self
             .try_create_directory(path, parent)
             .await?
@@ -948,110 +734,27 @@ impl<E> ExtractionRoot<E> {
         self.entries.set_state(entry, ExtractedEntry::Directory);
     }
 
+    /// Real directories stay in place, even when empty. This keeps every
+    /// verified parent valid for the rest of extraction, including its aliases.
     async fn replace_leaf(
-        &mut self,
-        path: &NormalizedPath,
-        entry: EntryId,
-        parent: EntryId,
-    ) -> Result<bool, ExtractError<E>> {
-        let metadata = self.metadata(path, parent).await?;
-        if metadata.is_none() && self.entries.state(entry).is_none() {
-            return Ok(false);
-        }
-        self.check_replacement(path, entry)?;
-        if let Some(metadata) = metadata {
-            self.remove_leaf(path, entry, parent, &metadata).await?;
-        }
-        self.entries.clear_state(entry);
-        Ok(true)
-    }
-
-    fn check_replacement(
         &self,
         path: &NormalizedPath,
-        entry: EntryId,
-    ) -> Result<(), ExtractError<E>> {
-        if !self.can_replace(entry) {
-            return Err(ExtractError::<E>::PathCollision {
+        parent: EntryId,
+    ) -> Result<bool, ExtractError<E>> {
+        let Some(metadata) = self.metadata(path, parent).await? else {
+            return Ok(false);
+        };
+        let is_link = metadata_is_link(&metadata);
+        if !self.allow_overwrites || (metadata.is_dir() && !is_link) {
+            return Err(ExtractError::PathCollision {
                 path: path.to_path_buf(),
             });
         }
-        Ok(())
-    }
-
-    fn can_replace(&self, entry: EntryId) -> bool {
-        self.allow_overwrites && !self.entries.has_active_children(entry)
-    }
-
-    // Symbolic-link graph resolution.
-
-    fn resolve_terminal(
-        &self,
-        path: &NormalizedPath,
-        resolution_work_bytes: &mut usize,
-    ) -> Result<ResolvedTarget, &'static str> {
-        let mut path = Cow::Borrowed(path);
-        let mut visited = HashSet::new();
-        for _ in 0..=MAX_SYMLINK_EXPANSIONS {
-            check_symlink_resolution_limit(resolution_work_bytes, &path)?;
-            if !visited.insert(path.as_ref().clone()) {
-                return Err("symbolic-link target cycle");
-            }
-            let mut components = path.components().peekable();
-            let mut entry = Some(ROOT_ENTRY);
-            let mut rewritten = None;
-            while let Some(component) = components.next() {
-                entry = entry.and_then(|parent| self.entries.child(parent, component));
-                if let Some(entry) = entry {
-                    match self.entries.state(entry) {
-                        Some(ExtractedEntry::Symlink { index }) => {
-                            if let Some(link) = self.symlinks.get(index) {
-                                let mut target = link.resolved_target.clone();
-                                target.extend(components.by_ref());
-                                rewritten = Some(target);
-                                break;
-                            }
-                        }
-                        Some(ExtractedEntry::File) if components.peek().is_some() => {
-                            return Ok(ResolvedTarget::Known(TerminalKind::Dangling));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            drop(components);
-            if let Some(rewritten) = rewritten {
-                path = Cow::Owned(rewritten);
-            } else {
-                return Ok(match entry.and_then(|entry| self.entries.state(entry)) {
-                    Some(ExtractedEntry::Directory) => {
-                        ResolvedTarget::Known(TerminalKind::Directory)
-                    }
-                    Some(ExtractedEntry::File) => ResolvedTarget::Known(TerminalKind::NonDirectory),
-                    Some(ExtractedEntry::Symlink { .. }) => continue,
-                    None => ResolvedTarget::Filesystem(path.into_owned()),
-                });
-            }
-        }
-        Err("symbolic-link target expansion limit exceeded")
-    }
-
-    async fn inspect_target(&self, path: &NormalizedPath) -> Result<TerminalKind, ExtractError<E>> {
-        self.with_root(
-            "inspect symbolic-link target",
-            path,
-            |directory, path| match directory.metadata(path) {
-                Ok(metadata) if metadata.is_dir() => Ok(TerminalKind::Directory),
-                Ok(_) => Ok(TerminalKind::NonDirectory),
-                Err(error) => match error.kind() {
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
-                        Ok(TerminalKind::Dangling)
-                    }
-                    _ => Err(error),
-                },
-            },
-        )
-        .await
+        self.with_entry_parent("remove file", path, parent, move |directory, path| {
+            remove_file_or_symlink(directory, path, is_link)
+        })
+        .await?;
+        Ok(true)
     }
 
     // Capability-relative filesystem access.
@@ -1069,31 +772,6 @@ impl<E> ExtractionRoot<E> {
             }
         })
         .await
-    }
-
-    async fn remove_leaf(
-        &mut self,
-        path: &NormalizedPath,
-        entry: EntryId,
-        parent: EntryId,
-        metadata: &Metadata,
-    ) -> Result<(), ExtractError<E>> {
-        if metadata.is_dir() && !metadata_is_link(metadata) {
-            // Windows directory handles do not share delete access.
-            self.directory_handles.remove(entry);
-            let (directory, relative_path) = self.entry_capability(path, parent);
-            run_blocking_io(directory, relative_path, |directory, path| {
-                directory.remove_dir(path)
-            })
-            .await?
-            .map_err(|source| remove_directory_error(path.to_path_buf(), source))
-        } else {
-            let is_link = metadata_is_link(metadata);
-            self.with_entry_parent("remove file", path, parent, move |directory, path| {
-                remove_file_or_symlink(directory, path, is_link)
-            })
-            .await
-        }
     }
 
     async fn open_file(
@@ -1114,21 +792,6 @@ impl<E> ExtractionRoot<E> {
         Ok(file)
     }
 
-    /// Attempts symbolic-link creation without attaching a path to an expected
-    /// physical-filesystem collision.
-    async fn try_create_symlink(
-        &self,
-        path: &NormalizedPath,
-        parent: EntryId,
-        contents: String,
-    ) -> Result<io::Result<()>, ExtractError<E>> {
-        let (directory, relative_path) = self.entry_capability(path, parent);
-        run_blocking_io(directory, relative_path, move |directory, path| {
-            create_symlink(directory, &contents, path)
-        })
-        .await
-    }
-
     /// Creates and opens a directory in one blocking task.
     ///
     /// The inner result carries errors from `create_dir` so callers can handle
@@ -1147,27 +810,6 @@ impl<E> ExtractionRoot<E> {
         .await
     }
 
-    /// Runs an operation against the root capability with the full relative path.
-    async fn with_root<T, F>(
-        &self,
-        operation: &'static str,
-        path: &NormalizedPath,
-        action: F,
-    ) -> Result<T, ExtractError<E>>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Dir, &Path) -> io::Result<T> + Send + 'static,
-    {
-        run_blocking(
-            Arc::clone(&self.directory),
-            operation,
-            path,
-            path.to_path_buf(),
-            action,
-        )
-        .await
-    }
-
     /// Runs an operation against the nearest cached parent capability.
     ///
     /// `action` receives only the leaf when its parent is cached; diagnostics
@@ -1183,18 +825,18 @@ impl<E> ExtractionRoot<E> {
         T: Send + 'static,
         F: FnOnce(&Dir, &Path) -> io::Result<T> + Send + 'static,
     {
-        let (directory, relative_path) = self.entry_capability(path, parent);
-        run_blocking(directory, operation, path, relative_path, action).await
-    }
-
-    fn entry_capability(&self, path: &NormalizedPath, parent: EntryId) -> (Arc<Dir>, PathBuf) {
         let (directory, relative_path) = entry_capability(
             &self.directory,
             &self.directory_handles,
             path.as_path(),
             parent,
         );
-        (Arc::clone(directory), relative_path.to_owned())
+        let directory = Arc::clone(directory);
+        let relative_path = relative_path.to_owned();
+        tokio::task::spawn_blocking(move || action(&directory, &relative_path))
+            .await
+            .map_err(ExtractError::<E>::BlockingTask)?
+            .map_err(|source| ExtractError::filesystem(operation, path.to_path_buf(), source))
     }
 }
 
@@ -1213,47 +855,11 @@ fn entry_capability<'a>(
     (directory, path)
 }
 
-fn check_symlink_resolution_limit(
-    resolution_work_bytes: &mut usize,
-    path: &NormalizedPath,
-) -> Result<(), &'static str> {
-    let mut prefix_bytes = 0usize;
-    let mut work_bytes = path
-        .as_str()
-        .len()
-        .checked_mul(2)
-        .ok_or(SYMLINK_RESOLUTION_LIMIT_EXCEEDED)?;
-    for component in path.components() {
-        prefix_bytes = prefix_bytes
-            .checked_add(component.len())
-            .and_then(|bytes| bytes.checked_add(1))
-            .ok_or(SYMLINK_RESOLUTION_LIMIT_EXCEEDED)?;
-        work_bytes = work_bytes
-            .checked_add(prefix_bytes)
-            .ok_or(SYMLINK_RESOLUTION_LIMIT_EXCEEDED)?;
-    }
-    *resolution_work_bytes = resolution_work_bytes
-        .checked_add(work_bytes)
-        .filter(|bytes| *bytes <= MAX_SYMLINK_RESOLUTION_WORK_BYTES)
-        .ok_or(SYMLINK_RESOLUTION_LIMIT_EXCEEDED)?;
-    Ok(())
-}
-
 fn leaf_name(path: &NormalizedPath) -> &str {
     if let Some(file_name) = path.file_name() {
         file_name
     } else {
         path.as_str()
-    }
-}
-
-fn remove_directory_error<E>(path: PathBuf, source: io::Error) -> ExtractError<E> {
-    match source.kind() {
-        // POSIX permits both ENOTEMPTY and EEXIST for a nonempty directory.
-        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists => {
-            ExtractError::PathCollision { path }
-        }
-        _ => ExtractError::filesystem("remove directory", path, source),
     }
 }
 
@@ -1272,41 +878,6 @@ fn remove_file_or_symlink(directory: &Dir, path: &Path, is_link: bool) -> io::Re
             .or_else(|_| directory.remove_dir(path));
     }
     directory.remove_file(path)
-}
-
-/// Runs one capability-relative filesystem operation on Tokio's blocking pool.
-///
-/// `relative_path` is passed to `action`; `error_path` is retained only for
-/// [`ExtractError::Filesystem`] diagnostics.
-async fn run_blocking<E, T, F>(
-    directory: Arc<Dir>,
-    operation: &'static str,
-    error_path: &NormalizedPath,
-    relative_path: PathBuf,
-    action: F,
-) -> Result<T, ExtractError<E>>
-where
-    T: Send + 'static,
-    F: FnOnce(&Dir, &Path) -> io::Result<T> + Send + 'static,
-{
-    run_blocking_io(directory, relative_path, action)
-        .await?
-        .map_err(|source| ExtractError::filesystem(operation, error_path.to_path_buf(), source))
-}
-
-/// Runs one capability-relative filesystem operation without attaching a path to I/O errors.
-async fn run_blocking_io<E, T, F>(
-    directory: Arc<Dir>,
-    relative_path: PathBuf,
-    action: F,
-) -> Result<io::Result<T>, ExtractError<E>>
-where
-    T: Send + 'static,
-    F: FnOnce(&Dir, &Path) -> io::Result<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || action(&directory, &relative_path))
-        .await
-        .map_err(ExtractError::<E>::BlockingTask)
 }
 
 #[cfg(not(windows))]

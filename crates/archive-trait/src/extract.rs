@@ -25,24 +25,26 @@ pub struct ExtractPolicy {
 
 /// Controls how symbolic- and hard-link members are extracted.
 ///
-/// By default, symbolic links are preserved as native links, including links
-/// to pre-existing entries and missing targets. Resolving a preserved link
-/// must stay within the extraction root. Hard links require explicit opt-in.
-///
-/// Extraction limits preserved symbolic links to 8 MiB per archive across
-/// their records, paths, original targets, and normalized targets. Each link
-/// counts toward the limit even if a later member overwrites it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// By default, extraction preserves symbolic links on Unix and rejects hard
+/// links. See [`SymlinkPolicy::Preserve`] for the destination requirements.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LinkPolicy {
     pub(crate) symlink_policy: SymlinkPolicy,
     pub(crate) allow_hard_links: bool,
-    pub(crate) allow_missing_targets: bool,
 }
 
 /// Controls how symbolic-link members are handled during extraction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SymlinkPolicy {
-    /// Preserve symbolic-link members as native filesystem links.
+    /// Create native symbolic links in archive order on Unix.
+    ///
+    /// The destination must be empty when extraction starts. A nonempty
+    /// destination causes an error at the first symbolic link.
+    ///
+    /// Targets must be relative. Any `..` components must come before the
+    /// first named component and can ascend only as far as the extraction
+    /// root. Extraction preserves the target text without resolving it, so
+    /// dangling links and cycles are allowed.
     #[default]
     Preserve,
     /// Ignore symbolic-link members without changing the filesystem.
@@ -61,16 +63,6 @@ impl Default for ExtractPolicy {
     }
 }
 
-impl Default for LinkPolicy {
-    fn default() -> Self {
-        Self {
-            symlink_policy: SymlinkPolicy::default(),
-            allow_hard_links: false,
-            allow_missing_targets: true,
-        }
-    }
-}
-
 impl ExtractPolicy {
     /// Configures symbolic- and hard-link extraction behavior.
     pub fn link_policy(mut self, policy: LinkPolicy) -> Self {
@@ -80,9 +72,9 @@ impl ExtractPolicy {
 
     /// Configures whether archive members may replace existing entries.
     ///
-    /// Overwrites are **allowed by default**. Replacement never follows
-    /// symbolic links or recursively removes non-empty directories. Real
-    /// directories are always reused, including when overwrites are disabled.
+    /// Overwrites are **allowed by default**. Extraction never follows a
+    /// symbolic link or replaces a real directory, even an empty one. Directory
+    /// members reuse existing directories regardless of this setting.
     pub fn allow_overwrites(mut self, allow: bool) -> Self {
         self.allow_overwrites = allow;
         self
@@ -136,15 +128,6 @@ impl LinkPolicy {
         self.allow_hard_links = allow;
         self
     }
-
-    /// Configures whether symbolic links to missing targets may be extracted.
-    ///
-    /// Missing symbolic-link targets are **allowed by default**. This does not
-    /// affect hard-link validation.
-    pub fn allow_missing_targets(mut self, allow: bool) -> Self {
-        self.allow_missing_targets = allow;
-        self
-    }
 }
 
 /// Extracts a member stream into `destination` under the shared extraction policy.
@@ -156,12 +139,8 @@ pub async fn extract<A: Archive>(
     policy: ExtractPolicy,
 ) -> Result<(), ExtractError<A::Error>> {
     let write_failed = Arc::new(Notify::new());
-    let mut root = ExtractionRoot::<A::Error>::open(
-        destination,
-        policy.allow_overwrites,
-        Arc::clone(&write_failed),
-    )
-    .await?;
+    let mut root =
+        ExtractionRoot::<A::Error>::open(destination, policy, Arc::clone(&write_failed)).await?;
     // Scratch space reused for each payload read and streamed directly for large files.
     let mut chunk_buffer = Vec::new();
     // Complete small-file contents, buffered so payload validation precedes file creation.
@@ -190,7 +169,7 @@ pub async fn extract<A: Archive>(
                 Member::Directory { .. } => root.extract_directory(&decoded.path).await?,
                 Member::SymbolicLink { .. } => {
                     if policy.link_policy.symlink_policy == SymlinkPolicy::Preserve {
-                        root.reserve_symlink(decoded).await?;
+                        root.extract_symlink(decoded).await?;
                     }
                 }
                 Member::HardLink { size, payload, .. } => {
@@ -223,8 +202,7 @@ pub async fn extract<A: Archive>(
     };
     // Commit earlier validated files before reporting a later member error.
     root.flush_buffered_files().await?;
-    result?;
-    root.finalize_symlinks(policy.link_policy).await
+    result
 }
 
 fn check_member_policy<E, P>(

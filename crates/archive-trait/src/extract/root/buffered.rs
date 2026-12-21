@@ -9,11 +9,11 @@ use std::{
     },
 };
 
-use cap_std::fs::{Dir, File as CapFile, Metadata};
+use cap_std::fs::{Dir, File as CapFile};
 
 use super::{
     DirectoryHandles, EntryId, FileOpenMode, ROOT_ENTRY, entry_capability, metadata_is_link,
-    remove_directory_error, remove_file_or_symlink,
+    remove_file_or_symlink,
 };
 use crate::ExtractError;
 
@@ -31,7 +31,6 @@ pub(super) enum BufferedFileReplacement {
 /// A failure while creating a parent or writing a validated buffered file.
 pub(super) enum BufferedError {
     Collision,
-    RemoveDirectory(io::Error),
     Filesystem {
         operation: &'static str,
         source: io::Error,
@@ -40,7 +39,6 @@ pub(super) enum BufferedError {
 
 /// One fully validated small file prepared for ordered batch creation.
 pub(super) struct BufferedFile {
-    pub(super) entry: EntryId,
     pub(super) parent: EntryId,
     pub(super) path: Arc<str>,
     pub(super) executable: bool,
@@ -76,7 +74,6 @@ impl BufferedError {
     pub(super) fn into_extract<E>(self, path: PathBuf) -> ExtractError<E> {
         match self {
             Self::Collision => ExtractError::PathCollision { path },
-            Self::RemoveDirectory(source) => remove_directory_error(path, source),
             Self::Filesystem { operation, source } => {
                 ExtractError::filesystem(operation, path, source)
             }
@@ -117,7 +114,6 @@ pub(super) fn write_buffered_files(
             }
             BufferedOperation::File(file) => {
                 if execute {
-                    handles.remove(file.entry);
                     let path = Path::new(file.path.as_ref());
                     // Reopen an evicted parent when the next file can reuse it.
                     if file.parent != ROOT_ENTRY
@@ -202,10 +198,12 @@ pub(super) fn write_buffered_file(
         }
         Err(error) => return Err(BufferedError::filesystem("inspect", error)),
     };
-    if replacement == BufferedFileReplacement::Disallowed {
+    let is_link = metadata_is_link(&metadata);
+    if replacement == BufferedFileReplacement::Disallowed || (metadata.is_dir() && !is_link) {
         return Err(BufferedError::Collision);
     }
-    remove_buffered_leaf(directory, path, &metadata)?;
+    remove_file_or_symlink(directory, path, is_link)
+        .map_err(|source| BufferedError::filesystem("remove file", source))?;
     let file = mode
         .open(directory, path)
         .map_err(|source| BufferedError::filesystem("create file", source))?;
@@ -215,19 +213,4 @@ pub(super) fn write_buffered_file(
 fn write_buffered_contents(mut file: CapFile, contents: &[u8]) -> Result<(), BufferedError> {
     file.write_all(contents)
         .map_err(|source| BufferedError::filesystem("write file", source))
-}
-
-fn remove_buffered_leaf(
-    directory: &Dir,
-    path: &Path,
-    metadata: &Metadata,
-) -> Result<(), BufferedError> {
-    if metadata.is_dir() && !metadata_is_link(metadata) {
-        return directory
-            .remove_dir(path)
-            .map_err(BufferedError::RemoveDirectory);
-    }
-
-    remove_file_or_symlink(directory, path, metadata_is_link(metadata))
-        .map_err(|source| BufferedError::filesystem("remove file", source))
 }

@@ -40,9 +40,14 @@ General properties:
 - By default, an attacker should never be able to extract files or other stream contents
   outside of the extraction root. A user must explicitly opt into a non-default extraction
   policy to allow this.
-- When extraction succeeds with the default policy, resolving the target of any extracted
-  symbolic link must stay within the extraction root. The target may already exist in the
-  destination, come from the archive, or be missing.
+- Preserving symbolic links requires an initially empty extraction root under the
+  caller's exclusive control. Extraction creates links in archive order and never
+  follows them or replaces real directories.
+- Under ordinary Unix path resolution, an extracted symbolic link cannot lead
+  outside that root. Any `..` components must come before the first named component
+  and can ascend only as far as the root. All links in the tree obey this rule.
+  Targets can be missing or cyclic. Moving a subtree on its own can invalidate the
+  containment guarantee.
 - If you drop an `Archive::extract_in` future, pending filesystem operations can still
   modify the extraction root. Retry a cancelled extraction in a fresh directory.
 
@@ -50,7 +55,7 @@ In addition, the following are **never** considered security vulnerabilities wit
 archive-trait:
 
 - Race conditions during extraction that are caused by concurrent, external
-  mutations of the extraction root. tar-codec assumes that it has unique write
+  mutations of the extraction root. archive-trait assumes that it has unique write
   access to the extraction root.
 - Race conditions during archive construction that are caused by concurrent,
   external mutations of the file(s) being archived. tar-codec assumes that it has
