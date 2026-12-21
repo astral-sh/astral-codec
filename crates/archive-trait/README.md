@@ -25,6 +25,18 @@ async fn list_paths<A: Archive>(archive: A) -> Result<(), A::Error> {
 To extract the members to a directory, use `Archive::extract_in` with an
 `ExtractPolicy`.
 
+To move just one directory, extract into an empty staging directory and
+call `subtree` on the result. Keep the tree unchanged until the move.
+
+```rust
+let extracted = archive.extract_in(&staging, ExtractPolicy::default()).await?;
+std::fs::rename(extracted.subtree("pkg/install")?, destination)?;
+```
+
+`subtree` checks each component of the path without walking its contents.
+Extraction records one depth limit for the whole archive, so even a link in
+another directory or one later overwritten can rule out a move.
+
 ## Writing
 
 Call `ArchiveBuilder::builder` on a tar or ZIP encoder to get a `Builder`.

@@ -287,9 +287,10 @@ pub trait Archive: Sized {
     /// This method requires the `fs` feature.
     ///
     /// Extraction creates `destination` if needed. Preserving symbolic links
-    /// (the default on Unix) requires an initially empty destination. Keep the
-    /// whole tree together when moving it, since a relative link can point
-    /// outside a subtree. Hard links require opt-in through [`extract::LinkPolicy`].
+    /// (the default on Unix) requires an initially empty destination. To move
+    /// just part of the extracted tree, first select the directory to move
+    /// with [`extract::Extracted::subtree`]. Hard links require opt-in through
+    /// [`extract::LinkPolicy`].
     ///
     /// Archived Unix permission modes are normalized rather than restored.
     /// When creating a regular file on Unix, the extractor requests mode
@@ -313,7 +314,7 @@ pub trait Archive: Sized {
         self,
         destination: P,
         policy: extract::ExtractPolicy,
-    ) -> Result<(), ExtractError<Self::Error>> {
+    ) -> Result<extract::Extracted, ExtractError<Self::Error>> {
         extract::extract(self.members(), destination.as_ref(), policy).await
     }
 }

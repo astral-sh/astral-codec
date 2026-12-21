@@ -147,7 +147,8 @@ pub(super) fn decode_member<E, P>(
 
 /// Converts archive path syntax into a contained, root-relative UTF-8 path.
 fn normalize_member_path<E>(position: u64, value: &str) -> Result<NormalizedPath, ExtractError<E>> {
-    validate_extraction_path(position, "member path", value)?;
+    validate_extraction_path(value)
+        .map_err(|reason| ExtractError::unsafe_path(position, "member path", value, reason))?;
     let mut path = NormalizedPath::default();
     for component in value.split('/') {
         match component {
@@ -169,39 +170,28 @@ fn normalize_member_path<E>(position: u64, value: &str) -> Result<NormalizedPath
 /// Leading `..` components can only ascend through the link's real parents.
 /// Once a name might resolve to another link, no remaining component can
 /// ascend. The same rule applies to each link encountered along the way.
-pub(super) fn validate_symlink_target<E>(
-    position: u64,
-    path: &NormalizedPath,
+/// Returns the depth reached after any leading `..` components.
+pub(super) fn validate_symlink_target(
     value: &str,
-) -> Result<(), ExtractError<E>> {
-    validate_extraction_path(position, "symbolic-link target", value)?;
-    let mut parents = path.parent_components();
+    mut parent_depth: usize,
+) -> Result<usize, &'static str> {
+    validate_extraction_path(value)?;
     let mut normal_component_seen = false;
     for component in value.split('/') {
         match component {
             "" | "." => {}
+            ".." if normal_component_seen => {
+                return Err("contains ambiguous parent-directory traversal");
+            }
             ".." => {
-                if normal_component_seen {
-                    return Err(ExtractError::unsafe_path(
-                        position,
-                        "symbolic-link target",
-                        value,
-                        "contains ambiguous parent-directory traversal",
-                    ));
-                }
-                if parents.next().is_none() {
-                    return Err(ExtractError::unsafe_path(
-                        position,
-                        "symbolic-link target",
-                        value,
-                        "escapes the destination root",
-                    ));
-                }
+                parent_depth = parent_depth
+                    .checked_sub(1)
+                    .ok_or("escapes the destination root")?;
             }
             _ => normal_component_seen = true,
         }
     }
-    Ok(())
+    Ok(parent_depth)
 }
 
 /// Checks whether the original path spelling requires a directory.
@@ -210,47 +200,12 @@ pub(super) fn has_directory_suffix(value: &str) -> bool {
 }
 
 /// Applies platform-independent separator and absolute-path checks.
-fn validate_extraction_path<E>(
-    position: u64,
-    context: &'static str,
-    value: &str,
-) -> Result<(), ExtractError<E>> {
+fn validate_extraction_path(value: &str) -> Result<(), &'static str> {
     if value.contains('\\') {
-        return Err(ExtractError::unsafe_path(
-            position,
-            context,
-            value,
-            "contains a backslash separator",
-        ));
+        return Err("contains a backslash separator");
     }
     if value.starts_with('/') {
-        return Err(ExtractError::unsafe_path(
-            position,
-            context,
-            value,
-            "is absolute",
-        ));
-    }
-    for component in Path::new(value).components() {
-        match component {
-            Component::Prefix(_) => {
-                return Err(ExtractError::unsafe_path(
-                    position,
-                    context,
-                    value,
-                    "contains a platform path prefix",
-                ));
-            }
-            Component::RootDir => {
-                return Err(ExtractError::unsafe_path(
-                    position,
-                    context,
-                    value,
-                    "is absolute",
-                ));
-            }
-            _ => {}
-        }
+        return Err("is absolute");
     }
     // Link resolution can move any component to the root of the normalized
     // path, where a drive-relative component would become a platform prefix.
@@ -259,12 +214,7 @@ fn validate_extraction_path<E>(
             Path::new(component).components().next(),
             Some(Component::Prefix(_) | Component::RootDir)
         ) {
-            return Err(ExtractError::unsafe_path(
-                position,
-                context,
-                value,
-                "contains a platform path prefix",
-            ));
+            return Err("contains a platform path prefix");
         }
     }
     Ok(())
@@ -275,7 +225,8 @@ pub(super) fn resolve_hard_link_target<E>(
     position: u64,
     value: &str,
 ) -> Result<NormalizedPath, ExtractError<E>> {
-    validate_extraction_path(position, "hard-link target", value)?;
+    validate_extraction_path(value)
+        .map_err(|reason| ExtractError::unsafe_path(position, "hard-link target", value, reason))?;
     let mut path = NormalizedPath::default();
     for component in value.split('/') {
         match component {
@@ -329,19 +280,9 @@ mod tests {
 
     #[test]
     fn link_resolution_uses_normalized_utf8_components() {
-        let path =
-            normalize_member_path::<()>(0, "dir/nested/link").expect("link path should normalize");
-        validate_symlink_target::<()>(0, &path, "./.././/../target/")
-            .expect("leading parent components should resolve");
-
-        assert!(matches!(
-            validate_symlink_target::<()>(0, &path, "../target/.."),
-            Err(ExtractError::UnsafePath { .. })
-        ));
-        assert!(matches!(
-            validate_symlink_target::<()>(0, &path, "../../../escape"),
-            Err(ExtractError::UnsafePath { .. })
-        ));
+        assert_eq!(validate_symlink_target("./.././/../target/", 2), Ok(0));
+        assert!(validate_symlink_target("../target/..", 2).is_err());
+        assert!(validate_symlink_target("../../../escape", 2).is_err());
 
         let resolved = resolve_hard_link_target::<()>(0, "base/child/../other")
             .expect("lexical hard-link target should resolve");
@@ -358,10 +299,6 @@ mod tests {
             ));
         }
 
-        let path = normalize_member_path::<()>(0, "dir/link").expect("link path should normalize");
-        assert!(matches!(
-            validate_symlink_target::<()>(0, &path, "../C:relative"),
-            Err(ExtractError::UnsafePath { .. })
-        ));
+        assert!(validate_symlink_target("../C:relative", 1).is_err());
     }
 }

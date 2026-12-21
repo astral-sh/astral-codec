@@ -7,7 +7,7 @@ use std::{
 
 use archive_trait::{
     Archive, ExtractError, Member, MemberMetadata, MemberPayload, SpecialKind,
-    extract::{ExtractPolicy, extract},
+    extract::{ExtractPolicy, Extracted, extract},
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt};
@@ -362,7 +362,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Archive for ZipArchive<R> {
         self,
         destination: P,
         policy: ExtractPolicy,
-    ) -> Result<(), ExtractError<Self::Error>> {
+    ) -> Result<Extracted, ExtractError<Self::Error>> {
         let destination = destination.as_ref();
         // Read ahead only when starting at the beginning in physical order.
         // An active decoder has its own payload state to finish first.

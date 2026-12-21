@@ -9,7 +9,7 @@ use std::{
     fs as std_fs, io,
     marker::PhantomData,
     mem,
-    path::{MAIN_SEPARATOR, Path},
+    path::{Component, MAIN_SEPARATOR, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -43,7 +43,7 @@ use self::buffered::{
     write_buffered_files,
 };
 use super::{
-    ExtractPolicy, SymlinkPolicy,
+    ExtractPolicy,
     path::{
         ExtractMember, NormalizedPath, has_directory_suffix, resolve_hard_link_target,
         validate_symlink_target,
@@ -202,8 +202,10 @@ pub(super) struct ExtractionRoot<E> {
     allow_overwrites: bool,
     /// The latest state recorded for every path encountered by the extraction.
     entries: EntryTree,
-    /// Whether we verified that the destination was empty before writing.
-    can_preserve_symlinks: bool,
+    /// Canonical path of the open destination.
+    destination: PathBuf,
+    /// None if we couldn't verify that the destination was initially empty.
+    max_strip_depth: Option<usize>,
     /// Validated files and their parents awaiting ordered creation in one blocking task.
     buffered_operations: Vec<BufferedOperation>,
     /// Total payload size retained by [`Self::buffered_operations`].
@@ -256,6 +258,77 @@ async fn write_payload<P: MemberPayload>(
     result
 }
 
+/// A successfully extracted archive. See [`crate::Archive::extract_in`].
+#[derive(Debug)]
+pub struct Extracted {
+    destination: PathBuf,
+    max_strip_depth: Option<usize>,
+}
+
+impl Extracted {
+    /// Returns the path to a directory that can be moved out of the extracted tree.
+    ///
+    /// Pass a path relative to the initially empty destination. Keep the tree
+    /// unchanged until the move. Each component must name a real directory.
+    ///
+    /// This checks only the selected path. Extraction records how far symbolic
+    /// links ascend, so a link elsewhere in the archive or one later overwritten
+    /// can also prevent a move.
+    pub fn subtree(&self, relative: impl AsRef<Path>) -> io::Result<PathBuf> {
+        let Some(max_strip_depth) = self.max_strip_depth else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selecting a subtree requires an initially empty destination",
+            ));
+        };
+        let mut selected = self.destination.clone();
+        let mut depth = 0;
+        for component in relative.as_ref().components() {
+            if component == Component::CurDir {
+                continue;
+            }
+            let Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a relative directory without `..`",
+                ));
+            };
+            // A drive-relative component can reset the path when pushed separately.
+            // Win32 also strips trailing spaces and periods from ordinary paths.
+            #[cfg(windows)]
+            if name.as_encoded_bytes().contains(&b':')
+                || matches!(name.as_encoded_bytes().last(), Some(b' ' | b'.'))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid Windows directory component",
+                ));
+            }
+            depth += 1;
+            if depth > max_strip_depth {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a symbolic link could escape the selected directory",
+                ));
+            }
+            selected.push(name);
+            check_directory(&selected)?;
+        }
+        Ok(selected)
+    }
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    let metadata = std_fs::symlink_metadata(path)?;
+    if ambient_metadata_is_link(&metadata) || !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected a real directory at {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 impl<E> ExtractionRoot<E> {
     // Member operations invoked by the extraction loop.
 
@@ -273,32 +346,26 @@ impl<E> ExtractionRoot<E> {
             requested
         }
         .to_owned();
-        let (directory, can_preserve_symlinks) = tokio::task::spawn_blocking(move || {
-            match std_fs::symlink_metadata(&destination) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    std_fs::create_dir_all(&destination)?;
+        let (directory, destination, max_strip_depth) = tokio::task::spawn_blocking(move || {
+            if let Err(error) = check_directory(&destination) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
-            }
-            let metadata = std_fs::symlink_metadata(&destination)?;
-            if ambient_metadata_is_link(&metadata) || !metadata.is_dir() {
-                return Err(io::Error::other("destination is not a real directory"));
+                std_fs::create_dir_all(&destination)?;
+                check_directory(&destination)?;
             }
             let path = std_fs::canonicalize(destination)?;
-            let directory = Dir::open_ambient_dir(path, ambient_authority())?;
+            let directory = Dir::open_ambient_dir(&path, ambient_authority())?;
             let metadata = directory.dir_metadata()?;
             if metadata_is_link(&metadata) || !metadata.is_dir() {
                 return Err(io::Error::other("destination is not a real directory"));
             }
-            // Probe before the first write. If we cannot establish emptiness,
-            // only members that need native symbolic links have to fail.
-            let can_preserve_symlinks = cfg!(unix)
-                && policy.link_policy.symlink_policy == SymlinkPolicy::Preserve
-                && directory
-                    .entries()
-                    .is_ok_and(|mut entries| entries.next().is_none());
-            Ok((Arc::new(directory), can_preserve_symlinks))
+            // Only an initially empty directory lets us account for every link.
+            let max_strip_depth = directory
+                .entries()
+                .is_ok_and(|mut entries| entries.next().is_none())
+                .then_some(usize::MAX);
+            Ok((Arc::new(directory), path, max_strip_depth))
         })
         .await
         .map_err(ExtractError::<E>::BlockingTask)?
@@ -311,7 +378,8 @@ impl<E> ExtractionRoot<E> {
             directory_handles: DirectoryHandles::default(),
             allow_overwrites: policy.allow_overwrites,
             entries: EntryTree::new(),
-            can_preserve_symlinks,
+            destination,
+            max_strip_depth,
             buffered_operations: Vec::new(),
             buffered_file_bytes: 0,
             buffered_file_task: None,
@@ -319,6 +387,14 @@ impl<E> ExtractionRoot<E> {
             buffered_file_cancellation: Arc::new(AtomicBool::new(false)),
             buffered_write_failed,
             error: PhantomData,
+        })
+    }
+
+    pub(super) async fn finish(mut self) -> Result<Extracted, ExtractError<E>> {
+        self.flush_buffered_files().await?;
+        Ok(Extracted {
+            destination: mem::take(&mut self.destination),
+            max_strip_depth: self.max_strip_depth,
         })
     }
 
@@ -401,15 +477,28 @@ impl<E> ExtractionRoot<E> {
         member: ExtractMember,
     ) -> Result<(), ExtractError<E>> {
         self.flush_buffered_files().await?;
-        if !self.can_preserve_symlinks {
+        let Some(max_strip_depth) = &mut self.max_strip_depth else {
             return Err(ExtractError::invalid_link(
                 member.position,
                 member.path.to_path_buf(),
                 member.link_target,
                 "preserving symbolic links requires an initially empty destination",
             ));
+        };
+        let parent_depth = member.path.parent_components().count();
+        let depth =
+            validate_symlink_target(&member.link_target, parent_depth).map_err(|reason| {
+                ExtractError::unsafe_path(
+                    member.position,
+                    "symbolic-link target",
+                    &member.link_target,
+                    reason,
+                )
+            })?;
+        // A target without `..` stays inside any directory containing the link.
+        if depth < parent_depth {
+            *max_strip_depth = (*max_strip_depth).min(depth);
         }
-        validate_symlink_target(member.position, &member.path, &member.link_target)?;
         let parent = self.ensure_parents(&member.path).await?;
         self.replace_leaf(&member.path, parent).await?;
         self.with_entry_parent(
@@ -552,7 +641,7 @@ impl<E> ExtractionRoot<E> {
             || self.buffered_file_bytes >= BUFFERED_FILE_BATCH_MAX_BYTES
     }
 
-    pub(super) async fn flush_buffered_files(&mut self) -> Result<(), ExtractError<E>> {
+    async fn flush_buffered_files(&mut self) -> Result<(), ExtractError<E>> {
         self.start_buffered_batch().await?;
         self.finish_buffered_batch().await
     }

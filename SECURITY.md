@@ -46,8 +46,13 @@ General properties:
 - Under ordinary Unix path resolution, an extracted symbolic link cannot lead
   outside that root. Any `..` components must come before the first named component
   and can ascend only as far as the root. All links in the tree obey this rule.
-  Targets can be missing or cyclic. Moving a subtree on its own can invalidate the
-  containment guarantee.
+  Targets can be missing or cyclic.
+- To move a subdirectory, start with an empty destination and use
+  `Extracted::subtree` on the directory to keep. Leave the tree unchanged
+  until the move. Extraction records the shallowest depth reached by any
+  ascending symlink. For example, `pkg/bin/tool -> ../lib/tool` permits
+  moving `pkg` but rules out moving `pkg/bin`. The limit applies across
+  the archive, including links later overwritten.
 - If you drop an `Archive::extract_in` future, pending filesystem operations can still
   modify the extraction root. Retry a cancelled extraction in a fresh directory.
 

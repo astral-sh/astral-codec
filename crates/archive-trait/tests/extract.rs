@@ -84,10 +84,32 @@ async fn extracts_common_members_and_streams_payload_sizes() {
     let temp = tempdir().expect("temporary directory should be created");
     let destination = temp.path().join("out");
 
-    archive
+    let extracted = archive
         .extract_in(&destination, ExtractPolicy::default())
         .await
         .expect("archive should extract");
+
+    assert_eq!(
+        extracted
+            .subtree("bin")
+            .expect("directory should be movable"),
+        destination
+            .canonicalize()
+            .expect("destination should exist")
+            .join("bin")
+    );
+    for path in [
+        Path::new("bin/tool"),
+        Path::new("bin/.."),
+        #[cfg(windows)]
+        Path::new("bin/C:outside"),
+        temp.path(),
+    ] {
+        assert!(matches!(
+            extracted.subtree(path),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
 
     for (path, expected) in [
         ("bin/tool", &b"run"[..]),
@@ -624,9 +646,13 @@ async fn destination_junctions_are_rejected_as_parents_and_roots() {
     std::fs::write(outside.join("keep"), b"keep").expect("outside file should be written");
 
     let destination = temp.path().join("parent");
-    std::fs::create_dir(&destination).expect("destination should be created");
+    let extracted = TestArchive::new([])
+        .extract_in(&destination, ExtractPolicy::default())
+        .await
+        .expect("archive should extract");
     junction::create(&outside, destination.join("junction"))
         .expect("parent junction should be created");
+    assert!(extracted.subtree("junction").is_err());
     assert!(matches!(
         TestArchive::new([entry::file("junction/file", b"archive")])
             .extract_in(&destination, ExtractPolicy::default())

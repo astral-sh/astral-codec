@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use self::{path::decode_member, root::ExtractionRoot};
 use super::*;
+pub use root::Extracted;
 
 /// Controls behavior shared by [`Archive::extract_in`] implementations.
 ///
@@ -44,7 +45,8 @@ pub enum SymlinkPolicy {
     /// Targets must be relative. Any `..` components must come before the
     /// first named component and can ascend only as far as the extraction
     /// root. Extraction preserves the target text without resolving it, so
-    /// dangling links and cycles are allowed.
+    /// dangling links and cycles are allowed. Use [`Extracted::subtree`] before
+    /// moving a directory out of the extracted tree.
     #[default]
     Preserve,
     /// Ignore symbolic-link members without changing the filesystem.
@@ -137,7 +139,7 @@ pub async fn extract<A: Archive>(
     mut members: Members<A>,
     destination: &Path,
     policy: ExtractPolicy,
-) -> Result<(), ExtractError<A::Error>> {
+) -> Result<Extracted, ExtractError<A::Error>> {
     let write_failed = Arc::new(Notify::new());
     let mut root =
         ExtractionRoot::<A::Error>::open(destination, policy, Arc::clone(&write_failed)).await?;
@@ -201,8 +203,9 @@ pub async fn extract<A: Archive>(
         .await
     };
     // Commit earlier validated files before reporting a later member error.
-    root.flush_buffered_files().await?;
-    result
+    let extracted = root.finish().await?;
+    result?;
+    Ok(extracted)
 }
 
 fn check_member_policy<E, P>(
