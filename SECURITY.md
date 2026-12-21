@@ -40,18 +40,18 @@ General properties:
 - By default, an attacker should never be able to extract files or other stream contents
   outside of the extraction root. A user must explicitly opt into a non-default extraction
   policy to allow this.
-- When extraction succeeds with the default policy, resolving the target of any extracted
-  symbolic link must stay within the extraction root. The target may already exist in the
-  destination, come from the archive, or be missing.
+- Preserving symbolic links requires an initially empty extraction root. Resolving
+  an extracted symbolic link must never leave that root.
+- The same guarantee holds for a directory returned by `Extracted::subtree` if
+  the tree remains unchanged between extraction and the move.
 - If you drop an `Archive::extract_in` future, pending filesystem operations can still
   modify the extraction root. Retry a cancelled extraction in a fresh directory.
 
 In addition, the following are **never** considered security vulnerabilities within
 archive-trait:
 
-- Race conditions during extraction that are caused by concurrent, external
-  mutations of the extraction root. tar-codec assumes that it has unique write
-  access to the extraction root.
+- Race conditions caused by external changes to the extraction root. The caller must
+  have exclusive write access to the tree throughout extraction.
 - Race conditions during archive construction that are caused by concurrent,
   external mutations of the file(s) being archived. tar-codec assumes that it has
   unique read access to any requested files at the time of archival.

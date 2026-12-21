@@ -12,8 +12,6 @@ use support::EntryKind;
 use support::{
     ArchiveBuilder, ArchiveFormat, header, pax_record, set_ustar_path, single_pax_member,
 };
-#[cfg(unix)]
-use tar_codec::extract::LinkPolicy;
 use tar_codec::{
     Archive as _, DecodeError, ExtractError, ExtractPolicyViolation, TarArchive,
     extract::ExtractPolicy,
@@ -89,7 +87,8 @@ async fn extracts_files_directories_large_payloads_and_archive_path_syntax() {
         .ustar("large", b'0', &large_payload, "", 0o644);
     let bytes = archive.finish();
 
-    std::fs::create_dir_all(destination.join("large")).unwrap();
+    std::fs::create_dir(&destination).expect("destination should be created");
+    std::fs::write(destination.join("large"), b"old").expect("ambient file should be created");
     TarArchive::new(bytes.as_slice())
         .extract_in(&destination, ExtractPolicy::default())
         .await
@@ -302,6 +301,7 @@ async fn later_entries_replace_duplicate_normalized_and_ambient_files() {
     let destination = temp.path().join("out");
     std::fs::create_dir(&destination).unwrap();
     std::fs::write(destination.join("ambient"), b"ambient").unwrap();
+    std::fs::write(destination.join("directory"), b"ambient").expect("create ambient file");
 
     let mut archive = ArchiveBuilder::new();
     archive
@@ -309,13 +309,15 @@ async fn later_entries_replace_duplicate_normalized_and_ambient_files() {
         .ustar("same", b'0', b"new", "", 0o644)
         .ustar("nested//./normalized", b'0', b"old", "", 0o644)
         .ustar("nested/normalized", b'0', b"new", "", 0o644)
-        .ustar("ambient", b'0', b"archive", "", 0o644);
+        .ustar("ambient", b'0', b"archive", "", 0o644)
+        .ustar("directory", b'5', b"", "", 0o755);
     let bytes = archive.finish();
     TarArchive::new(bytes.as_slice())
         .extract_in(&destination, ExtractPolicy::default())
         .await
         .unwrap();
 
+    assert!(destination.join("directory").is_dir());
     assert_eq!(std::fs::read(destination.join("same")).unwrap(), b"new");
     assert_eq!(
         std::fs::read(destination.join("nested/normalized")).unwrap(),
@@ -360,7 +362,11 @@ async fn later_entries_replace_representative_cross_kind_paths() {
     let temp = tempdir().unwrap();
     for (case, first, last) in [
         ("file-to-directory", EntryKind::File, EntryKind::Directory),
-        ("directory-to-file", EntryKind::Directory, EntryKind::File),
+        (
+            "symbolic-link-to-file",
+            EntryKind::SymbolicLink,
+            EntryKind::File,
+        ),
         (
             "file-to-symbolic-link",
             EntryKind::File,
@@ -382,7 +388,7 @@ async fn later_entries_replace_representative_cross_kind_paths() {
         TarArchive::new(bytes.as_slice())
             .extract_in(
                 &destination,
-                ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
+                ExtractPolicy::default().allow_hard_links(true),
             )
             .await
             .unwrap();
@@ -414,62 +420,11 @@ async fn later_entries_replace_representative_cross_kind_paths() {
     }
 }
 
-/// Ensures exact-path members can replace eligible leaves while descendants
-/// cannot implicitly promote non-directory ancestors into directories.
-///
-/// The ancestor cases cover archive-created regular files, hard links, and
-/// pending symbolic links, as well as an ambient regular file. The descendant
-/// uses a PAX `path` override so the check applies to the effective member path.
+/// The descendant uses a PAX `path` override so the check applies to the effective member path.
 #[cfg(unix)]
 #[tokio::test]
-async fn extraction_replaces_empty_leaves_but_rejects_non_directory_parents() {
+async fn extraction_rejects_non_directory_parents() {
     let temp = tempdir().unwrap();
-    for (case, existing_file, archive_kind) in [
-        ("file-to-directory", true, EntryKind::Directory),
-        ("file-to-symbolic-link", true, EntryKind::SymbolicLink),
-        ("directory-to-file", false, EntryKind::File),
-        ("directory-to-hard-link", false, EntryKind::HardLink),
-    ] {
-        let destination = temp.path().join(case);
-        std::fs::create_dir(&destination).unwrap();
-        if existing_file {
-            std::fs::write(destination.join("same"), b"ambient").unwrap();
-        } else {
-            DirBuilder::new()
-                .mode(0o311)
-                .create(destination.join("same"))
-                .expect("create an unreadable directory");
-        }
-        let mut archive = ArchiveBuilder::new();
-        archive
-            .ustar("target", b'0', b"target", "", 0o644)
-            .entry("same", archive_kind, b"archive");
-        let bytes = archive.finish();
-        TarArchive::new(bytes.as_slice())
-            .extract_in(
-                &destination,
-                ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
-            )
-            .await
-            .unwrap();
-        match archive_kind {
-            EntryKind::File => {
-                assert_eq!(std::fs::read(destination.join("same")).unwrap(), b"archive");
-            }
-            EntryKind::Directory => assert!(destination.join("same").is_dir()),
-            EntryKind::SymbolicLink => {
-                assert_eq!(
-                    std::fs::read_link(destination.join("same")).unwrap(),
-                    Path::new("target")
-                );
-            }
-            EntryKind::HardLink => {
-                std::fs::write(destination.join("target"), b"updated").unwrap();
-                assert_eq!(std::fs::read(destination.join("same")).unwrap(), b"updated");
-            }
-        }
-    }
-
     for (case, parent) in [
         ("file-parent", EntryKind::File),
         ("symbolic-link-parent", EntryKind::SymbolicLink),
@@ -487,7 +442,7 @@ async fn extraction_replaces_empty_leaves_but_rejects_non_directory_parents() {
             TarArchive::new(bytes.as_slice())
                 .extract_in(
                     &destination,
-                    ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true)),
+                    ExtractPolicy::default().allow_hard_links(true),
                 )
                 .await,
             Err(ExtractError::PathCollision { path }) if path == Path::new("parent")
@@ -504,7 +459,10 @@ async fn extraction_replaces_empty_leaves_but_rejects_non_directory_parents() {
                 );
             }
             EntryKind::SymbolicLink => {
-                assert!(!destination.join("parent").exists());
+                assert_eq!(
+                    std::fs::read_link(destination.join("parent")).expect("symlink should remain"),
+                    Path::new("target")
+                );
             }
             EntryKind::Directory => {}
         }
@@ -553,7 +511,7 @@ async fn disabled_overwrites_reject_replacements_but_reuse_directories() {
             );
             archive.finish()
         }),
-        ("pending-symlink", false, {
+        ("symlink", false, {
             let mut archive = ArchiveBuilder::new();
             archive
                 .ustar("same", b'2', b"", "missing", 0o644)
@@ -606,31 +564,43 @@ async fn disabled_overwrites_reject_replacements_but_reuse_directories() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn non_empty_directories_are_never_replaced() -> std::io::Result<()> {
+async fn directories_are_never_replaced() -> std::io::Result<()> {
     let temp = tempdir()?;
-    let archives = [
-        ("archive-child", {
-            let mut archive = ArchiveBuilder::new();
-            archive
-                .ustar("same/child", b'0', b"keep", "", 0o644)
-                .ustar("same", b'0', b"replace", "", 0o644);
-            archive.finish()
-        }),
-        ("pending-symlink-child", {
-            let mut archive = ArchiveBuilder::new();
-            archive
-                .ustar("same/link", b'2', b"", "missing", 0o644)
-                .ustar("same", b'0', b"replace", "", 0o644);
-            archive.finish()
-        }),
-    ];
-    for (case, bytes) in archives {
+    for (case, path, first, replacement) in [
+        (
+            "archive-child",
+            "same/child",
+            EntryKind::File,
+            EntryKind::File,
+        ),
+        (
+            "symbolic-link",
+            "same",
+            EntryKind::Directory,
+            EntryKind::SymbolicLink,
+        ),
+        (
+            "hard-link",
+            "same",
+            EntryKind::Directory,
+            EntryKind::HardLink,
+        ),
+    ] {
         let destination = temp.path().join(case);
+        let mut archive = ArchiveBuilder::new();
+        archive
+            .ustar("target", b'0', b"target", "", 0o644)
+            .entry(path, first, b"keep")
+            .entry("same", replacement, b"replace");
+        let bytes = archive.finish();
         assert!(matches!(
             TarArchive::new(bytes.as_slice())
-                .extract_in(&destination, ExtractPolicy::default())
+                .extract_in(
+                    &destination,
+                    ExtractPolicy::default().allow_hard_links(true),
+                )
                 .await,
-            Err(ExtractError::PathCollision { .. })
+            Err(ExtractError::PathCollision { path }) if path == Path::new("same")
         ));
         assert!(destination.join("same").is_dir());
     }

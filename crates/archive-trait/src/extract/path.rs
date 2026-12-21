@@ -14,14 +14,10 @@ pub(super) struct ExtractMember {
 }
 
 /// A normalized, contained extraction path whose components are valid UTF-8.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct NormalizedPath(String);
 
 impl NormalizedPath {
-    pub(super) fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }
@@ -44,14 +40,6 @@ impl NormalizedPath {
         components
     }
 
-    pub(super) fn parent(&self) -> Self {
-        if let Some((parent, _)) = self.0.rsplit_once('/') {
-            Self(parent.to_owned())
-        } else {
-            Self::default()
-        }
-    }
-
     pub(super) fn file_name(&self) -> Option<&str> {
         if self.is_empty() {
             None
@@ -67,7 +55,7 @@ impl NormalizedPath {
         self.0.push_str(component);
     }
 
-    pub(super) fn pop(&mut self) -> bool {
+    fn pop(&mut self) -> bool {
         if let Some(separator) = self.0.rfind('/') {
             self.0.truncate(separator);
             true
@@ -76,12 +64,6 @@ impl NormalizedPath {
         } else {
             self.0.clear();
             true
-        }
-    }
-
-    pub(super) fn extend<'a>(&mut self, components: impl IntoIterator<Item = &'a str>) {
-        for component in components {
-            self.push(component);
         }
     }
 
@@ -165,7 +147,8 @@ pub(super) fn decode_member<E, P>(
 
 /// Converts archive path syntax into a contained, root-relative UTF-8 path.
 fn normalize_member_path<E>(position: u64, value: &str) -> Result<NormalizedPath, ExtractError<E>> {
-    validate_extraction_path(position, "member path", value)?;
+    validate_extraction_path(value)
+        .map_err(|reason| ExtractError::unsafe_path(position, "member path", value, reason))?;
     let mut path = NormalizedPath::default();
     for component in value.split('/') {
         match component {
@@ -184,52 +167,31 @@ fn normalize_member_path<E>(position: u64, value: &str) -> Result<NormalizedPath
     Ok(path)
 }
 
-/// A symbolic-link target normalized relative to its member path.
-pub(super) struct ValidatedSymlinkTarget {
-    pub(super) resolved_target: NormalizedPath,
-    pub(super) requires_directory: bool,
-}
-
-/// Validates a symbolic-link target without resolving the archive link graph.
-pub(super) fn validate_symlink_target<E>(
-    position: u64,
-    path: &NormalizedPath,
+/// Leading `..` components can only ascend through the link's real parents.
+/// Once a name might resolve to another link, no remaining component can
+/// ascend. The same rule applies to each link encountered along the way.
+/// Returns the depth reached after any leading `..` components.
+pub(super) fn validate_symlink_target(
     value: &str,
-) -> Result<ValidatedSymlinkTarget, ExtractError<E>> {
-    validate_extraction_path(position, "symbolic-link target", value)?;
-    let mut resolved = path.parent();
+    mut parent_depth: usize,
+) -> Result<usize, &'static str> {
+    validate_extraction_path(value)?;
     let mut normal_component_seen = false;
     for component in value.split('/') {
         match component {
             "" | "." => {}
+            ".." if normal_component_seen => {
+                return Err("contains ambiguous parent-directory traversal");
+            }
             ".." => {
-                if normal_component_seen {
-                    return Err(ExtractError::unsafe_path(
-                        position,
-                        "symbolic-link target",
-                        value,
-                        "contains ambiguous parent-directory traversal",
-                    ));
-                }
-                if !resolved.pop() {
-                    return Err(ExtractError::unsafe_path(
-                        position,
-                        "symbolic-link target",
-                        value,
-                        "escapes the destination root",
-                    ));
-                }
+                parent_depth = parent_depth
+                    .checked_sub(1)
+                    .ok_or("escapes the destination root")?;
             }
-            component => {
-                normal_component_seen = true;
-                resolved.push(component);
-            }
+            _ => normal_component_seen = true,
         }
     }
-    Ok(ValidatedSymlinkTarget {
-        resolved_target: resolved,
-        requires_directory: has_directory_suffix(value),
-    })
+    Ok(parent_depth)
 }
 
 /// Checks whether the original path spelling requires a directory.
@@ -238,47 +200,12 @@ pub(super) fn has_directory_suffix(value: &str) -> bool {
 }
 
 /// Applies platform-independent separator and absolute-path checks.
-fn validate_extraction_path<E>(
-    position: u64,
-    context: &'static str,
-    value: &str,
-) -> Result<(), ExtractError<E>> {
+fn validate_extraction_path(value: &str) -> Result<(), &'static str> {
     if value.contains('\\') {
-        return Err(ExtractError::unsafe_path(
-            position,
-            context,
-            value,
-            "contains a backslash separator",
-        ));
+        return Err("contains a backslash separator");
     }
     if value.starts_with('/') {
-        return Err(ExtractError::unsafe_path(
-            position,
-            context,
-            value,
-            "is absolute",
-        ));
-    }
-    for component in Path::new(value).components() {
-        match component {
-            Component::Prefix(_) => {
-                return Err(ExtractError::unsafe_path(
-                    position,
-                    context,
-                    value,
-                    "contains a platform path prefix",
-                ));
-            }
-            Component::RootDir => {
-                return Err(ExtractError::unsafe_path(
-                    position,
-                    context,
-                    value,
-                    "is absolute",
-                ));
-            }
-            _ => {}
-        }
+        return Err("is absolute");
     }
     // Link resolution can move any component to the root of the normalized
     // path, where a drive-relative component would become a platform prefix.
@@ -287,26 +214,20 @@ fn validate_extraction_path<E>(
             Path::new(component).components().next(),
             Some(Component::Prefix(_) | Component::RootDir)
         ) {
-            return Err(ExtractError::unsafe_path(
-                position,
-                context,
-                value,
-                "contains a platform path prefix",
-            ));
+            return Err("contains a platform path prefix");
         }
     }
     Ok(())
 }
 
-/// Resolves a lexical link target against `base` while enforcing containment.
-pub(super) fn resolve_link_target<E>(
+/// Hard-link targets are relative to the extraction root.
+pub(super) fn resolve_hard_link_target<E>(
     position: u64,
-    context: &'static str,
     value: &str,
-    base: &NormalizedPath,
 ) -> Result<NormalizedPath, ExtractError<E>> {
-    validate_extraction_path(position, context, value)?;
-    let mut path = base.clone();
+    validate_extraction_path(value)
+        .map_err(|reason| ExtractError::unsafe_path(position, "hard-link target", value, reason))?;
+    let mut path = NormalizedPath::default();
     for component in value.split('/') {
         match component {
             "" | "." => {}
@@ -314,7 +235,7 @@ pub(super) fn resolve_link_target<E>(
                 if !path.pop() {
                     return Err(ExtractError::unsafe_path(
                         position,
-                        context,
+                        "hard-link target",
                         value,
                         "escapes the destination root",
                     ));
@@ -338,7 +259,7 @@ mod tests {
         assert_eq!(path.as_str(), "α/β");
         assert_eq!(path.components().collect::<Vec<_>>(), ["α", "β"]);
         assert_eq!(path.file_name(), Some("β"));
-        assert_eq!(path.parent().as_str(), "α");
+        assert_eq!(path.parent_components().collect::<Vec<_>>(), ["α"]);
         assert_eq!(path.to_path_buf(), PathBuf::from("α").join("β"));
 
         let parent = normalize_member_path::<()>(0, "α").expect("parent should normalize");
@@ -359,24 +280,11 @@ mod tests {
 
     #[test]
     fn link_resolution_uses_normalized_utf8_components() {
-        let path =
-            normalize_member_path::<()>(0, "dir/nested/link").expect("link path should normalize");
-        let target = validate_symlink_target::<()>(0, &path, "../../target/")
-            .expect("leading parent components should resolve");
-        assert_eq!(target.resolved_target.as_str(), "target");
-        assert!(target.requires_directory);
+        assert_eq!(validate_symlink_target("./.././/../target/", 2), Ok(0));
+        assert!(validate_symlink_target("../target/..", 2).is_err());
+        assert!(validate_symlink_target("../../../escape", 2).is_err());
 
-        assert!(matches!(
-            validate_symlink_target::<()>(0, &path, "../target/.."),
-            Err(ExtractError::UnsafePath { .. })
-        ));
-        assert!(matches!(
-            validate_symlink_target::<()>(0, &path, "../../../escape"),
-            Err(ExtractError::UnsafePath { .. })
-        ));
-
-        let base = normalize_member_path::<()>(0, "base").expect("base should normalize");
-        let resolved = resolve_link_target::<()>(0, "hard-link target", "child/../other", &base)
+        let resolved = resolve_hard_link_target::<()>(0, "base/child/../other")
             .expect("lexical hard-link target should resolve");
         assert_eq!(resolved.as_str(), "base/other");
     }
@@ -391,10 +299,6 @@ mod tests {
             ));
         }
 
-        let path = normalize_member_path::<()>(0, "dir/link").expect("link path should normalize");
-        assert!(matches!(
-            validate_symlink_target::<()>(0, &path, "../C:relative"),
-            Err(ExtractError::UnsafePath { .. })
-        ));
+        assert!(validate_symlink_target("../C:relative", 1).is_err());
     }
 }

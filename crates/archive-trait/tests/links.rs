@@ -1,8 +1,11 @@
 pub mod support;
 
+#[cfg(unix)]
+use std::{fs, io, path::Path};
+
 use archive_trait::{
     Archive as _, ExtractError, ExtractPolicyViolation,
-    extract::{ExtractPolicy, LinkPolicy, SymlinkPolicy},
+    extract::{ExtractPolicy, SymlinkPolicy},
 };
 use support::{TestArchive, entry};
 use tempfile::tempdir;
@@ -18,10 +21,11 @@ async fn preserves_symlink_chains_and_supports_hard_link_payloads() {
         entry::symbolic_link("first", "second"),
         entry::hard_link("hard", "target", b"new"),
     ]);
-    let policy = ExtractPolicy::default().link_policy(LinkPolicy::default().allow_hard_links(true));
-
     archive
-        .extract_in(&destination, policy)
+        .extract_in(
+            &destination,
+            ExtractPolicy::default().allow_hard_links(true),
+        )
         .await
         .expect("links should extract");
 
@@ -33,6 +37,51 @@ async fn preserves_symlink_chains_and_supports_hard_link_payloads() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ascending_symlinks_limit_how_many_directories_can_be_stripped() -> io::Result<()> {
+    let temp = tempdir()?;
+    let extracted = TestArchive::new([
+        entry::symbolic_link("pkg/up", ".."),
+        entry::symbolic_link("pkg/bin/tool", "../module"),
+    ])
+    .extract_in(temp.path().join("first"), ExtractPolicy::default())
+    .await
+    .expect("both links are contained in the staging tree");
+    assert!(matches!(
+        extracted.subtree("pkg"),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData
+    ));
+
+    let extracted = TestArchive::new([
+        entry::symbolic_link("pkg/install/bin/tool", "../module"),
+        entry::file("pkg/install/module", b"local"),
+        entry::symbolic_link("pkg/install/dangling", "missing"),
+        entry::symbolic_link("alias", "pkg"),
+    ])
+    .extract_in(temp.path().join("second"), ExtractPolicy::default())
+    .await
+    .expect("archive should extract");
+
+    assert!(extracted.subtree("alias/install").is_err());
+    let error = extracted
+        .subtree("pkg/install/bin")
+        .expect_err("the link would escape bin");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let message = error.to_string();
+    assert!(message.contains("pkg/install/bin"));
+    assert!(message.contains("depth to 2"));
+    let selected = extracted.subtree("./pkg/install")?;
+    let installed = temp.path().join("installed");
+    fs::rename(selected, &installed)?;
+    assert_eq!(fs::read(installed.join("bin/tool"))?, b"local");
+    assert_eq!(
+        fs::read_link(installed.join("dangling"))?,
+        Path::new("missing")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn link_policies_reject_or_skip_without_creating_links() {
     let temp = tempdir().expect("temporary directory should be created");
@@ -41,20 +90,20 @@ async fn link_policies_reject_or_skip_without_creating_links() {
             "symbolic",
             "link",
             entry::symbolic_link("link", "target"),
-            LinkPolicy::default().symlink_policy(SymlinkPolicy::Reject),
+            ExtractPolicy::default().symlink_policy(SymlinkPolicy::Reject),
             ExtractPolicyViolation::SymbolicLink,
         ),
         (
             "hard",
             "hard",
             entry::hard_link("hard", "target", b"new"),
-            LinkPolicy::default(),
+            ExtractPolicy::default(),
             ExtractPolicyViolation::HardLink,
         ),
     ] {
         let destination = temp.path().join(case);
         let result = TestArchive::new([entry::file("target", b"keep"), member])
-            .extract_in(&destination, ExtractPolicy::default().link_policy(policy))
+            .extract_in(&destination, policy)
             .await;
         assert!(matches!(
             result,
@@ -74,11 +123,9 @@ async fn link_policies_reject_or_skip_without_creating_links() {
     ])
     .extract_in(
         &destination,
-        ExtractPolicy::default().link_policy(
-            LinkPolicy::default()
-                .symlink_policy(SymlinkPolicy::Reject)
-                .allow_hard_links(true),
-        ),
+        ExtractPolicy::default()
+            .symlink_policy(SymlinkPolicy::Reject)
+            .allow_hard_links(true),
     )
     .await
     .expect("hard-link policy should be independent of symbolic links");
@@ -90,18 +137,21 @@ async fn link_policies_reject_or_skip_without_creating_links() {
     }
 
     let destination = temp.path().join("skipped");
-    TestArchive::new([
-        entry::file("same", b"keep"),
+    std::fs::create_dir(&destination).expect("destination should be created");
+    std::fs::write(destination.join("same"), b"keep").expect("ambient file should be created");
+    let extracted = TestArchive::new([
+        entry::directory("dir"),
         entry::symbolic_link("same", "missing"),
         entry::symbolic_link("skipped", "missing"),
     ])
     .extract_in(
         &destination,
-        ExtractPolicy::default()
-            .link_policy(LinkPolicy::default().symlink_policy(SymlinkPolicy::Skip)),
+        ExtractPolicy::default().symlink_policy(SymlinkPolicy::Skip),
     )
     .await
     .expect("skipped link should not fail");
+    // The pre-existing contents weren't checked during extraction.
+    assert!(extracted.subtree("dir").is_err());
     assert_eq!(
         std::fs::read(destination.join("same")).expect("existing file should remain readable"),
         b"keep"

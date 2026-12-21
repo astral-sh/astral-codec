@@ -23,7 +23,8 @@ async fn list_paths<A: Archive>(archive: A) -> Result<(), A::Error> {
 ```
 
 To extract the members to a directory, use `Archive::extract_in` with an
-`ExtractPolicy`.
+`ExtractPolicy`. If you strip a top-level directory after extraction, use
+`Extracted::subtree` to check that symbolic links remain contained.
 
 ## Writing
 
