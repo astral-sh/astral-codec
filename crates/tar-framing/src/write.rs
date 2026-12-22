@@ -50,6 +50,19 @@ pub struct PaxMember<'a> {
     pub executable: bool,
 }
 
+/// Unix metadata for an ordinary member header.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PaxMemberMetadata {
+    /// Unix permission and special mode bits. Only the lower 12 bits are stored.
+    pub mode: u32,
+    /// Numeric owner ID.
+    pub uid: u64,
+    /// Numeric group ID.
+    pub gid: u64,
+    /// Modification time in whole seconds since the Unix epoch.
+    pub mtime: u64,
+}
+
 /// A failure while constructing strict pax framing blocks.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum FramingWriteError {
@@ -144,8 +157,28 @@ pub fn frame_pax_member_into(
     member: PaxMember<'_>,
     buffer: &mut Vec<u8>,
 ) -> Result<(), FramingWriteError> {
+    frame_pax_member_with_metadata_into(sequence, member, None, buffer)
+}
+
+/// Writes pax framing as in [`frame_pax_member_into`], using explicit Unix
+/// metadata when provided. Values too large for the ordinary header's UID,
+/// GID, or mtime fields are stored in local pax records.
+pub fn frame_pax_member_with_metadata_into(
+    sequence: u64,
+    member: PaxMember<'_>,
+    metadata: Option<PaxMemberMetadata>,
+    buffer: &mut Vec<u8>,
+) -> Result<(), FramingWriteError> {
     validate_member(member)?;
 
+    let (default_mode, typeflag) = match member.kind {
+        UstarKind::Regular => (if member.executable { 0o755 } else { 0o644 }, b'0'),
+        UstarKind::Directory => (0o755, b'5'),
+        UstarKind::SymbolicLink => (0o777, b'2'),
+        _ => {
+            return Err(FramingWriteError::UnsupportedMemberKind { kind: member.kind });
+        }
+    };
     let mut size_buffer = [0; MAX_DECIMAL_U64_BYTES];
     let size = decimal_u64(member.size, &mut size_buffer);
     let link_path = member.link_path.map(str::as_bytes);
@@ -156,6 +189,24 @@ pub fn frame_pax_member_into(
     if let Some(link_path) = link_path {
         append_pax_record(buffer, &PaxKeyword::LinkPath, link_path)?;
     }
+    let metadata = if let Some(mut metadata) = metadata {
+        for (value, field_len, keyword) in [
+            (&mut metadata.uid, UID_RANGE.len(), PaxKeyword::Uid),
+            (&mut metadata.gid, GID_RANGE.len(), PaxKeyword::Gid),
+            (&mut metadata.mtime, MTIME_RANGE.len(), PaxKeyword::Mtime),
+        ] {
+            if !fits_octal(field_len, *value) {
+                append_pax_record(buffer, &keyword, decimal_u64(*value, &mut size_buffer))?;
+                *value = 0;
+            }
+        }
+        metadata
+    } else {
+        PaxMemberMetadata {
+            mode: default_mode,
+            ..PaxMemberMetadata::default()
+        }
+    };
     let payload_len = buffer.len() - BLOCK_SIZE;
     let payload_size =
         u64::try_from(payload_len).map_err(|_| FramingWriteError::ArithmeticOverflow {
@@ -171,14 +222,6 @@ pub fn frame_pax_member_into(
     } else {
         0
     };
-    let (mode, typeflag) = match member.kind {
-        UstarKind::Regular => (if member.executable { 0o755 } else { 0o644 }, b'0'),
-        UstarKind::Directory => (0o755, b'5'),
-        UstarKind::SymbolicLink => (0o777, b'2'),
-        _ => {
-            return Err(FramingWriteError::UnsupportedMemberKind { kind: member.kind });
-        }
-    };
     let framing_len = padded_payload_len.checked_add(BLOCK_SIZE * 2).ok_or(
         FramingWriteError::ArithmeticOverflow {
             context: "pax framing length",
@@ -190,7 +233,10 @@ pub fn frame_pax_member_into(
     build_header_into(
         extended_header,
         (&[], extended_name),
-        0o644,
+        PaxMemberMetadata {
+            mode: 0o644,
+            ..PaxMemberMetadata::default()
+        },
         payload_size,
         b'x',
         b"",
@@ -207,7 +253,7 @@ pub fn frame_pax_member_into(
     build_header_into(
         member_header,
         member_path,
-        mode,
+        metadata,
         fallback_size,
         typeflag,
         member.link_path.unwrap_or_default().as_bytes(),
@@ -317,7 +363,7 @@ fn append_record_with_len(payload: &mut Vec<u8>, keyword: &PaxKeyword, value: &[
 fn build_header_into(
     block: &mut [u8],
     (prefix, name): (&[u8], &[u8]),
-    mode: u64,
+    metadata: PaxMemberMetadata,
     size: u64,
     typeflag: u8,
     link_path: &[u8],
@@ -334,11 +380,11 @@ fn build_header_into(
         block[LINK_NAME_RANGE.start..LINK_NAME_RANGE.start + link_path.len()]
             .copy_from_slice(link_path);
     }
-    if !encode_octal(&mut block[MODE_RANGE], mode)
-        || !encode_octal(&mut block[UID_RANGE], 0)
-        || !encode_octal(&mut block[GID_RANGE], 0)
+    if !encode_octal(&mut block[MODE_RANGE], u64::from(metadata.mode & 0o7777))
+        || !encode_octal(&mut block[UID_RANGE], metadata.uid)
+        || !encode_octal(&mut block[GID_RANGE], metadata.gid)
         || !encode_octal(&mut block[SIZE_RANGE], size)
-        || !encode_octal(&mut block[MTIME_RANGE], 0)
+        || !encode_octal(&mut block[MTIME_RANGE], metadata.mtime)
         // pax says that all other fields are "leading zero-filled octal numbers," even
         // if effectively unused (like devmajor and devminor are). We pedantically follow
         // this; GNU tar doesn't.
@@ -531,6 +577,39 @@ mod tests {
             value.to_string().as_bytes(),
             "value: {value}"
         );
+    }
+
+    #[test]
+    fn writes_unix_metadata_outside_ustar_range_as_pax_records() {
+        let mut bytes = Vec::new();
+        let member = pax_member("file", UstarKind::Regular, 0, None, false);
+        frame_pax_member_with_metadata_into(
+            0,
+            member,
+            Some(PaxMemberMetadata {
+                mode: 0o600,
+                uid: 1 << 21,
+                gid: 1 << 21,
+                mtime: 1 << 33,
+            }),
+            &mut bytes,
+        )
+        .expect("valid member");
+        bytes.extend_from_slice(end_marker_bytes());
+
+        let frames = ready(collect_frames(TarStream::new(ChunkedReader::new(
+            bytes, 19,
+        ))));
+        let records = frames
+            .iter()
+            .find_map(|frame| match frame {
+                Ok(Frame::Data(data)) => data.completed_pax_records(),
+                _ => None,
+            })
+            .expect("local pax records");
+        assert!(records.contains(&PaxRecord::Uid(PaxValue::Value(1 << 21))));
+        assert!(records.contains(&PaxRecord::Gid(PaxValue::Value(1 << 21))));
+        assert!(records.contains(&PaxRecord::Mtime(PaxValue::Value(1 << 33))));
     }
 
     #[test]

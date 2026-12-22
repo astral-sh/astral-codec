@@ -26,4 +26,4 @@ pub use decode::{
     DecodeError, DecodePolicy, DecodePolicyViolation, PaxDecodePolicy, PaxVendorAllowlist,
     PaxVendorExtensionPolicy, TarArchive, TarMemberPayload, TrailingDataPolicy,
 };
-pub use encode::{EncodeError, TarEncoder};
+pub use encode::{EncodeError, TarEncoder, TarFileOptions};
