@@ -46,6 +46,8 @@ General properties:
   the tree remains unchanged between extraction and the move.
 - If you drop an `Archive::extract_in` future, pending filesystem operations can still
   modify the extraction root. Retry a cancelled extraction in a fresh directory.
+- If concurrent calls to `Destination::create_file` refer to the same file, at most
+  one may succeed.
 
 In addition, the following are **never** considered security vulnerabilities within
 archive-trait:

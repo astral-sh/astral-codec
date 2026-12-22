@@ -85,7 +85,7 @@ pub mod entry {
         Err(TestError)
     }
 
-    fn metadata(path: &str) -> MemberMetadata {
+    pub fn metadata(path: &str) -> MemberMetadata {
         MemberMetadata {
             path: path.to_owned(),
             position: 0,

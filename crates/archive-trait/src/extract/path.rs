@@ -3,7 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::ExtractPolicy;
-use crate::{ExtractError, Member};
+use crate::{ExtractError, Member, MemberMetadata};
 
 /// The validated metadata needed while extracting one member.
 #[derive(Debug)]
@@ -14,7 +14,7 @@ pub(super) struct ExtractMember {
 }
 
 /// A normalized, contained extraction path whose components are valid UTF-8.
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct NormalizedPath(String);
 
 impl NormalizedPath {
@@ -38,6 +38,14 @@ impl NormalizedPath {
         let mut components = self.components();
         components.next_back();
         components
+    }
+
+    pub(super) fn parent(&self) -> Self {
+        if let Some((parent, _)) = self.0.rsplit_once('/') {
+            Self(parent.to_owned())
+        } else {
+            Self::default()
+        }
     }
 
     pub(super) fn file_name(&self) -> Option<&str> {
@@ -83,15 +91,14 @@ impl NormalizedPath {
     }
 }
 
-/// Validates and normalizes the path-bearing fields of one member.
-pub(super) fn decode_member<E, P>(
-    member: &Member<P>,
+pub(super) fn decode_member_path<E>(
+    metadata: &MemberMetadata,
+    directory: bool,
     policy: ExtractPolicy,
-) -> Result<ExtractMember, ExtractError<E>> {
-    let metadata = member.metadata();
+) -> Result<NormalizedPath, ExtractError<E>> {
     policy.check_name(metadata.position, "member path", &metadata.path)?;
 
-    if !matches!(member, Member::Directory { .. })
+    if !directory
         && (metadata.path.ends_with('/')
             || metadata
                 .path
@@ -106,7 +113,7 @@ pub(super) fn decode_member<E, P>(
         ));
     }
     let path = normalize_member_path(metadata.position, &metadata.path)?;
-    if path.is_empty() && !matches!(member, Member::Directory { .. }) {
+    if path.is_empty() && !directory {
         return Err(ExtractError::unsafe_path(
             metadata.position,
             "member path",
@@ -114,6 +121,16 @@ pub(super) fn decode_member<E, P>(
             "only a directory may resolve to the extraction root",
         ));
     }
+    Ok(path)
+}
+
+/// Validates and normalizes the path-bearing fields of one member.
+pub(super) fn decode_member<E, P>(
+    member: &Member<P>,
+    policy: ExtractPolicy,
+) -> Result<ExtractMember, ExtractError<E>> {
+    let metadata = member.metadata();
+    let path = decode_member_path(metadata, matches!(member, Member::Directory { .. }), policy)?;
     let link_target = match member {
         Member::SymbolicLink { target, .. } => {
             policy.check_name(metadata.position, "symbolic-link target", target)?;

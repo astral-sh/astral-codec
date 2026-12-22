@@ -26,6 +26,8 @@ To extract the members to a directory, use `Archive::extract_in` with an
 `ExtractPolicy`. If you strip a top-level directory after extraction, use
 `Extracted::subtree` to check that symbolic links remain contained.
 
+To extract files concurrently, share an `extract::Destination` across readers.
+
 ## Writing
 
 Call `ArchiveBuilder::builder` on a tar or ZIP encoder to get a `Builder`.
