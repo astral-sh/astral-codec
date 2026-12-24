@@ -1,7 +1,7 @@
 //! PAX record parsing, active-global updates, and per-member extension state.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     str::FromStr,
     sync::Arc,
@@ -246,6 +246,30 @@ impl<'global> PaxState<'global> {
             .as_ref()
             .map(|extension| extension.records.as_ref());
         Self::effective_record_from(local_records, self.global_records, keyword)
+    }
+
+    /// Returns each keyword's final record, including inherited globals and deletions.
+    ///
+    /// Local records override globals; the last local record wins. Order is unspecified.
+    ///
+    /// Unlike [`Self::effective_record`], this does not require the caller to know a
+    /// keyword in advance. Unlike [`Self::extensions`], it includes globals inherited
+    /// from earlier extensions that were not repeated for this member.
+    pub fn effective_records(&self) -> impl Iterator<Item = &PaxRecord> {
+        let mut seen = HashSet::new();
+        let mut local = self
+            .local_extension
+            .iter()
+            .flat_map(|extension| extension.records().iter().rev());
+        let mut global = self.global_records.records.as_slice().iter();
+        std::iter::from_fn(move || {
+            local
+                .find(|record| seen.insert(record.keyword()))
+                .or_else(|| {
+                    // Global records are already unique; only local overrides can hide them.
+                    global.find(|record| !seen.contains(&record.keyword()))
+                })
+        })
     }
 
     /// Returns the effective pax `path` value, including an explicit deletion.
@@ -811,6 +835,12 @@ mod tests {
             assert_eq!(
                 state.effective_record(&PaxKeyword::Comment),
                 case.expected.as_ref(),
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                state.effective_records().collect::<Vec<_>>(),
+                case.expected.iter().collect::<Vec<_>>(),
                 "{}",
                 case.name
             );

@@ -37,12 +37,18 @@ pub use builder::{ArchiveBuilder, BuildError, Builder, EntryMetadata, FilePayloa
 pub use name::{NameValidator, default_name_validator};
 
 /// Common metadata for one archive member.
+///
+/// `M` is the format-specific metadata supplied by the owning [`Archive`]. It
+/// defaults to `()`, so helpers that accept members should stay generic over
+/// `M` rather than naming `MemberMetadata` without a type argument.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MemberMetadata {
+pub struct MemberMetadata<M = ()> {
     /// The archive-relative member path before extraction normalization.
     pub path: String,
     /// The member's byte position in the source archive.
     pub position: u64,
+    /// Format-specific metadata, which may borrow the archive reader.
+    pub format: M,
 }
 
 /// A special-file kind that generic extraction deliberately rejects.
@@ -57,12 +63,16 @@ pub enum SpecialKind {
 }
 
 /// One format-neutral archive member.
+///
+/// `M` is this member's format-specific metadata and defaults to `()`. Helpers
+/// that accept members from more than one archive format should be generic over
+/// `M`, since `Member<P>` only accepts members without format metadata.
 #[derive(Debug)]
-pub enum Member<P> {
+pub enum Member<P, M = ()> {
     /// A regular file with a streaming payload.
     File {
         /// Common member metadata.
-        metadata: MemberMetadata,
+        metadata: MemberMetadata<M>,
         /// The logical, decoded payload size in bytes.
         ///
         /// `payload` must yield exactly this many bytes before completing
@@ -77,19 +87,19 @@ pub enum Member<P> {
     /// A directory.
     Directory {
         /// Common member metadata.
-        metadata: MemberMetadata,
+        metadata: MemberMetadata<M>,
     },
     /// A symbolic link.
     SymbolicLink {
         /// Common member metadata.
-        metadata: MemberMetadata,
+        metadata: MemberMetadata<M>,
         /// The archive-provided link target.
         target: String,
     },
     /// A hard link, optionally followed by replacement payload bytes.
     HardLink {
         /// Common member metadata.
-        metadata: MemberMetadata,
+        metadata: MemberMetadata<M>,
         /// The archive-provided link target.
         target: String,
         /// The logical, decoded replacement-payload size in bytes.
@@ -103,15 +113,15 @@ pub enum Member<P> {
     /// A parsed special file that cannot be extracted safely.
     Special {
         /// Common member metadata.
-        metadata: MemberMetadata,
+        metadata: MemberMetadata<M>,
         /// The special-file kind.
         kind: SpecialKind,
     },
 }
 
-impl<P> Member<P> {
+impl<P, M> Member<P, M> {
     /// Returns this member's common metadata.
-    pub fn metadata(&self) -> &MemberMetadata {
+    pub fn metadata(&self) -> &MemberMetadata<M> {
         match self {
             Self::File { metadata, .. }
             | Self::Directory { metadata }
@@ -122,7 +132,7 @@ impl<P> Member<P> {
     }
 
     /// Transforms this member's payload, if it has one.
-    pub fn map_payload<Q>(self, map: impl FnOnce(P) -> Q) -> Member<Q> {
+    pub fn map_payload<Q>(self, map: impl FnOnce(P) -> Q) -> Member<Q, M> {
         match self {
             Self::File {
                 metadata,
@@ -228,11 +238,12 @@ impl<A: Archive> Members<A> {
     /// Returns the next archive member.
     ///
     /// The returned payload borrows this cursor, so the cursor cannot advance
-    /// until that member is dropped or consumed.
+    /// until that member is dropped or consumed. Format metadata may also
+    /// borrow the cursor, including for members without a payload.
     /// See [`Archive::next_member`] for behavior after an error or cancellation.
     pub async fn next<'a>(
         &'a mut self,
-    ) -> Result<Option<Member<LentPayload<'a, A::Payload<'a>>>>, A::Error> {
+    ) -> Result<Option<Member<LentPayload<'a, A::Payload<'a>>, A::Metadata<'a>>>, A::Error> {
         Ok(self
             .archive
             .next_member()
@@ -249,6 +260,10 @@ impl<A: Archive> Members<A> {
 pub trait Archive: Sized {
     /// The archive-format error returned during member iteration.
     type Error;
+    /// Format-specific metadata lent by each member.
+    type Metadata<'a>
+    where
+        Self: 'a;
     /// The streaming payload type lent by each file member.
     type Payload<'a>: MemberPayload<Error = Self::Error>
     where
@@ -267,7 +282,7 @@ pub trait Archive: Sized {
     /// cancellation.
     async fn next_member<'a>(
         &'a mut self,
-    ) -> Result<Option<Member<Self::Payload<'a>>>, Self::Error>;
+    ) -> Result<Option<Member<Self::Payload<'a>, Self::Metadata<'a>>>, Self::Error>;
 
     /// Consumes this archive and returns its lending member cursor.
     ///
