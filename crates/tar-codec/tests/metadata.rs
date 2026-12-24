@@ -7,12 +7,12 @@ use support::{
     set_identity_byte,
 };
 use tar_codec::{
-    Archive as _, DecodeError, DecodePolicy, DecodePolicyViolation, ExtractError, PaxDecodePolicy,
-    PaxVendorExtensionPolicy, TarArchive, extract::ExtractPolicy,
+    Archive as _, DecodeError, DecodePolicy, DecodePolicyViolation, ExtractError, FrameError,
+    FrameErrorInner, PaxDecodePolicy, PaxVendorExtensionPolicy, TarArchive, extract::ExtractPolicy,
 };
 #[cfg(unix)]
 use tar_codec::{ExtractPolicyViolation, default_name_validator};
-use tar_framing::{ArchiveFormat as FramingFormat, FrameError, FrameErrorInner, PaxKeyword};
+use tar_framing::{ArchiveFormat as FramingFormat, PaxKeyword};
 use tempfile::tempdir;
 
 fn vendor_attribute_keyword() -> PaxKeyword {

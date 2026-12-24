@@ -13,11 +13,11 @@ use support::{
     single_pax_member,
 };
 use tar_codec::{
-    Archive as _, DecodeError, DecodePolicy, DecodePolicyViolation, Member, MemberPayload,
-    PaxDecodePolicy, SpecialKind, TarArchive, TrailingDataPolicy,
+    Archive as _, DecodeError, DecodePolicy, DecodePolicyViolation, FrameError, FrameErrorInner,
+    Member, MemberPayload, PaxDecodePolicy, SpecialKind, TarArchive, TrailingDataPolicy,
 };
 use tar_framing::{
-    BLOCK_SIZE, Block, FrameError, FrameErrorInner, GnuKind, PaxError, PaxKeyword, StreamPolicy,
+    BLOCK_SIZE, Block, GnuKind, PaxError, PaxKeyword, StreamPolicy,
     header::{GID_RANGE, GNAME_RANGE, MODE_RANGE, MTIME_RANGE, UID_RANGE, UNAME_RANGE},
     logical::{MemberExtensions, TarReader},
 };
